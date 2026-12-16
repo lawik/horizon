@@ -77,6 +77,13 @@ defmodule Horizon.TestHooks do
     end
   end
 
+  # What sent a request is told to the upstream, so tests can see it arrived.
+  @impl true
+  def apply_headers(headers, session, host, nil), do: apply_headers(headers, session, host)
+
+  def apply_headers(headers, session, host, origin),
+    do: [{"x-test-origin", origin} | apply_headers(headers, session, host)]
+
   @impl true
   def injected_headers(_session, host),
     do: for({pattern, name, _value} <- state().headers, Regex.match?(pattern, host), uniq: true, do: name)
@@ -101,9 +108,13 @@ defmodule Horizon.TestHooks do
   end
 
   @impl true
-  def check_request(session, method, host, path) do
+  def check_request(session, method, host, path), do: check_request(session, method, host, path, nil)
+
+  @impl true
+  def check_request(session, method, host, path, origin) do
     case state().requests do
       nil -> :allow
+      fun when is_function(fun, 5) -> fun.(session, method, host, path, origin)
       fun -> fun.(session, method, host, path)
     end
   end

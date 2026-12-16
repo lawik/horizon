@@ -31,6 +31,14 @@ defmodule Horizon.Hooks do
   """
   @callback apply_headers(headers(), session(), host :: String.t()) :: headers()
 
+  @doc """
+  `apply_headers/3` for a policy that tells apart what in the guest sent
+  a request: given its `origin` (`c:origin/2`, nil when unknown). When
+  exported it is called instead of `apply_headers/3`. Optional.
+  """
+  @callback apply_headers(headers(), session(), host :: String.t(), origin :: String.t() | nil) ::
+              headers()
+
   @doc "The names of the headers `apply_headers/3` sets for `host`."
   @callback injected_headers(session(), host :: String.t()) :: [String.t()]
 
@@ -88,6 +96,19 @@ defmodule Horizon.Hooks do
               :allow | {:respond, 100..599, headers(), iodata()}
 
   @doc """
+  `check_request/4` given the request's `origin` (`c:origin/2`, nil when
+  unknown). When exported it is called instead of `check_request/4`.
+  Optional.
+  """
+  @callback check_request(
+              session(),
+              method :: String.t(),
+              host :: String.t(),
+              path :: String.t(),
+              origin :: String.t() | nil
+            ) :: :allow | {:respond, 100..599, headers(), iodata()}
+
+  @doc """
   Has the last say over an allowed request's headers, after
   `apply_headers/3`, with its method and whole URL
   (`https://host:443/path?query`): for credentials that sign the request
@@ -123,7 +144,14 @@ defmodule Horizon.Hooks do
   @callback rewrite_body(session(), method :: String.t(), host :: String.t(), path :: String.t()) ::
               (binary() -> iodata()) | nil
 
-  @optional_callbacks git_authorize: 4, check_request: 4, sign_request: 4, resolve: 2, origin: 2, rewrite_body: 4
+  @optional_callbacks git_authorize: 4,
+                      check_request: 4,
+                      check_request: 5,
+                      apply_headers: 4,
+                      sign_request: 4,
+                      resolve: 2,
+                      origin: 2,
+                      rewrite_body: 4
 
   @doc """
   Announces an event, for UIs to follow without polling:

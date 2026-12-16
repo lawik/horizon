@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `apply_headers/4` and `check_request/5`, optional: the same hooks given
+  the request's origin (what in the guest sent it, from `origin/2`), so a
+  policy can add a credential, or allow a request, for one agent or
+  service rather than for the whole guest. Called instead of the shorter
+  ones when exported.
 - `rewrite_body/4`, an optional hook: the policy may change an allowed
   request's body before it is relayed, given the method, host and path.
   Such a body is read whole and sent with a `content-length` to fit;

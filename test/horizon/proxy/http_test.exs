@@ -286,4 +286,20 @@ defmodule Horizon.Proxy.HttpTest do
     assert response =~ "POST /v1/messages?\nMARK\n"
     refute response =~ "replaced"
   end
+
+  test "the policy is told which agent sent a request, for its headers and checks", %{port: port} do
+    test = self()
+
+    TestHooks.put_requests(fn _session, _method, _host, path, origin ->
+      send(test, {:checked, path, origin})
+      :allow
+    end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, Map.put(flow(:http, port), :origin, "agent-16"))
+    response = exchange(socket, :gen_tcp, "GET /who HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+    assert response =~ "x-test-origin=agent-16"
+    assert_received {:checked, "/who", "agent-16"}
+  end
 end

@@ -59,11 +59,21 @@ defmodule Horizon.Proxy.Http do
     hooks = Horizon.hooks()
     path = if conn.query_string == "", do: conn.request_path, else: conn.request_path <> "?" <> conn.query_string
 
-    if function_exported?(hooks, :check_request, 4) do
-      case hooks.check_request(flow.session, conn.method, host, path) do
-        :allow -> nil
-        {:respond, status, headers, body} -> {status, headers, body}
+    answer =
+      cond do
+        function_exported?(hooks, :check_request, 5) ->
+          hooks.check_request(flow.session, conn.method, host, path, flow[:origin])
+
+        function_exported?(hooks, :check_request, 4) ->
+          hooks.check_request(flow.session, conn.method, host, path)
+
+        true ->
+          :allow
       end
+
+    case answer do
+      :allow -> nil
+      {:respond, status, headers, body} -> {status, headers, body}
     end
   end
 
@@ -120,7 +130,7 @@ defmodule Horizon.Proxy.Http do
     headers =
       conn.req_headers
       |> Enum.reject(fn {name, _value} -> name in @hop_by_hop end)
-      |> Horizon.hooks().apply_headers(flow.session, host)
+      |> apply_headers(flow, host)
       |> sized(rewritten)
       |> sign(flow.session, conn.method, url)
 
@@ -174,6 +184,14 @@ defmodule Horizon.Proxy.Http do
       {:error, _error, {:sent, _status}} ->
         conn
     end
+  end
+
+  defp apply_headers(headers, flow, host) do
+    hooks = Horizon.hooks()
+
+    if function_exported?(hooks, :apply_headers, 4),
+      do: hooks.apply_headers(headers, flow.session, host, flow[:origin]),
+      else: hooks.apply_headers(headers, flow.session, host)
   end
 
   # A body the policy rewrites is read whole, here, before anything is
