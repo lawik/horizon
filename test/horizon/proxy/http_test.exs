@@ -235,4 +235,23 @@ defmodule Horizon.Proxy.HttpTest do
     :ok = Flows.register(other, flow(:http, port))
     assert exchange(other, :gen_tcp, "GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n") =~ "GET /plain"
   end
+
+  test "the policy may sign a request last, seeing its whole URL", %{port: port} do
+    test = self()
+
+    TestHooks.put_signer(fn session, method, url, headers ->
+      send(test, {:signing, session, method, url})
+      [{"authorization", "SIGNED"} | List.keydelete(headers, "authorization", 0)]
+    end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+    request = "GET /bucket/key?list-type=2 HTTP/1.1\r\nHost: localhost\r\nAuthorization: guest\r\n\r\n"
+    response = exchange(socket, :gen_tcp, request)
+
+    assert response =~ "authorization=SIGNED"
+    refute response =~ "authorization=guest"
+    assert_received {:signing, "test", "GET", url}
+    assert url == "http://localhost:#{port}/bucket/key?list-type=2"
+  end
 end

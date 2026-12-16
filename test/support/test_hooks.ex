@@ -17,6 +17,7 @@ defmodule Horizon.TestHooks do
     control_plane_port: nil,
     git: nil,
     requests: nil,
+    signer: nil,
     listener: nil
   }
 
@@ -41,6 +42,9 @@ defmodule Horizon.TestHooks do
 
   @doc "Answers check_request/4 with `fun`, given (session, method, host, path)."
   def put_requests(fun), do: update(:requests, fun)
+
+  @doc "Answers sign_request/4 with `fun`, given (session, method, url, headers)."
+  def put_signer(fun), do: update(:signer, fun)
 
   @doc "Sends every broadcast to `pid` as `{:broadcast, topic, message}`."
   def listen(pid), do: update(:listener, pid)
@@ -93,6 +97,14 @@ defmodule Horizon.TestHooks do
     case state().requests do
       nil -> :allow
       fun -> fun.(session, method, host, path)
+    end
+  end
+
+  @impl true
+  def sign_request(session, method, url, headers) do
+    case state().signer do
+      nil -> headers
+      fun -> fun.(session, method, url, headers)
     end
   end
 

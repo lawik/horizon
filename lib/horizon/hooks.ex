@@ -87,7 +87,16 @@ defmodule Horizon.Hooks do
   @callback check_request(session(), method :: String.t(), host :: String.t(), path :: String.t()) ::
               :allow | {:respond, 100..599, headers(), iodata()}
 
-  @optional_callbacks git_authorize: 4, check_request: 4
+  @doc """
+  Has the last say over an allowed request's headers, after
+  `apply_headers/3`, with its method and whole URL
+  (`https://host:443/path?query`): for credentials that sign the request
+  rather than travel in it, such as AWS Signature Version 4. The body is
+  streamed and not available. Optional.
+  """
+  @callback sign_request(session(), method :: String.t(), url :: String.t(), headers()) :: headers()
+
+  @optional_callbacks git_authorize: 4, check_request: 4, sign_request: 4
 
   @doc """
   Announces an event, for UIs to follow without polling:

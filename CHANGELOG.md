@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `sign_request/4`, an optional hook with the last say over an allowed
+  request's headers and its whole URL, for credentials that sign requests
+  (AWS Signature Version 4) instead of travelling in a header.
 - `check_request/4`, an optional hook: the policy sees each intercepted
   request before it is relayed and may answer it itself, so nothing goes
   upstream (refusing git over HTTPS, say).

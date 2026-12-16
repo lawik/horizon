@@ -118,6 +118,7 @@ defmodule Horizon.Proxy.Http do
       conn.req_headers
       |> Enum.reject(fn {name, _value} -> name in @hop_by_hop end)
       |> Horizon.hooks().apply_headers(flow.session, host)
+      |> sign(flow.session, conn.method, url)
 
     capture =
       Capture.begin(flow.session, conn.method, shown_url, headers, Horizon.hooks().injected_headers(flow.session, host))
@@ -164,6 +165,14 @@ defmodule Horizon.Proxy.Http do
       {:error, _error, {:sent, _status}} ->
         conn
     end
+  end
+
+  # Last say over the headers, with the whole URL to go by: where a
+  # request has to be signed with a secret the guest does not hold
+  # (`c:Horizon.Hooks.sign_request/4`).
+  defp sign(headers, session, method, url) do
+    hooks = Horizon.hooks()
+    if function_exported?(hooks, :sign_request, 4), do: hooks.sign_request(session, method, url, headers), else: headers
   end
 
   # The URL to request, with the port always given, and the same as it
