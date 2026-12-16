@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `check_request/4`, an optional hook: the policy sees each intercepted
+  request before it is relayed and may answer it itself, so nothing goes
+  upstream (refusing git over HTTPS, say).
 - The git door (`Horizon.Git.Ssh`): SSH connections the policy gives the
   new `:git` action are served by an SSH server in the data plane instead
   of reaching the forge. Each `git-upload-pack` / `git-receive-pack` is

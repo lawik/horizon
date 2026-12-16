@@ -16,6 +16,7 @@ defmodule Horizon.TestHooks do
     settings: %{allow_private_networks: false, capture_traffic: false, capture_body_kb: 1024, capture_memory_mb: 256},
     control_plane_port: nil,
     git: nil,
+    requests: nil,
     listener: nil
   }
 
@@ -37,6 +38,9 @@ defmodule Horizon.TestHooks do
 
   @doc "Answers git_authorize/4 with `fun`, given (session, host, access, repo)."
   def put_git(fun), do: update(:git, fun)
+
+  @doc "Answers check_request/4 with `fun`, given (session, method, host, path)."
+  def put_requests(fun), do: update(:requests, fun)
 
   @doc "Sends every broadcast to `pid` as `{:broadcast, topic, message}`."
   def listen(pid), do: update(:listener, pid)
@@ -81,6 +85,14 @@ defmodule Horizon.TestHooks do
     case state().git do
       nil -> {:deny, "no git here"}
       fun -> fun.(session, host, access, repo)
+    end
+  end
+
+  @impl true
+  def check_request(session, method, host, path) do
+    case state().requests do
+      nil -> :allow
+      fun -> fun.(session, method, host, path)
     end
   end
 

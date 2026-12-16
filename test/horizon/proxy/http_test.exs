@@ -208,4 +208,31 @@ defmodule Horizon.Proxy.HttpTest do
     # flow says plain HTTP upstream, which is what the test server speaks.
     assert exchange(socket, :ssl, "GET /secure HTTP/1.1\r\nHost: some.host.example\r\n\r\n") =~ "GET /secure"
   end
+
+  test "the policy may answer a request itself; nothing goes upstream", %{port: port} do
+    test = self()
+
+    TestHooks.put_requests(fn session, method, host, path ->
+      send(test, {:checked, session, method, host, path})
+
+      if String.contains?(path, "git-upload-pack"),
+        do: {:respond, 200, [{"content-type", "application/x-git-upload-pack-advertisement"}], "0013ERR not here\n"},
+        else: :allow
+    end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+    request = "GET /o/r.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    response = exchange(socket, :gen_tcp, request)
+
+    assert response =~ "HTTP/1.1 200"
+    assert response =~ "application/x-git-upload-pack-advertisement"
+    assert response =~ "0013ERR not here"
+    refute response =~ "GET /o/r.git"
+    assert_received {:checked, "test", "GET", "localhost", "/o/r.git/info/refs?service=git-upload-pack"}
+
+    {:ok, other} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(other, flow(:http, port))
+    assert exchange(other, :gen_tcp, "GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n") =~ "GET /plain"
+  end
 end

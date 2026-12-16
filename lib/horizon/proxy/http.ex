@@ -44,21 +44,53 @@ defmodule Horizon.Proxy.Http do
   defp forward(conn, flow) do
     host = flow.host || conn.host
 
-    if reachable?(host, flow.dst_port) do
-      relay(conn, flow, host)
-    else
-      Logger.warning("#{flow.session}: refused #{conn.method} to #{host}, a private address")
-
-      Activity.record(
-        flow.session,
-        :request,
-        403,
-        "#{conn.method} #{host}#{conn.request_path} refused: private address",
-        %{method: conn.method, url: "#{host}#{conn.request_path}", host: host}
-      )
-
-      send_resp(conn, 403, "#{Horizon.label()}: #{host} is on a private network\n")
+    cond do
+      not reachable?(host, flow.dst_port) -> refuse_private(conn, flow, host)
+      response = answered(conn, flow, host) -> respond_instead(conn, flow, host, response)
+      true -> relay(conn, flow, host)
     end
+  end
+
+  # The policy may answer a request itself instead of letting it through
+  # (`c:Horizon.Hooks.check_request/4`).
+  defp answered(conn, flow, host) do
+    hooks = Horizon.hooks()
+    path = if conn.query_string == "", do: conn.request_path, else: conn.request_path <> "?" <> conn.query_string
+
+    if function_exported?(hooks, :check_request, 4) do
+      case hooks.check_request(flow.session, conn.method, host, path) do
+        :allow -> nil
+        {:respond, status, headers, body} -> {status, headers, body}
+      end
+    end
+  end
+
+  defp respond_instead(conn, flow, host, {status, headers, body}) do
+    Logger.info("#{flow.session}: #{conn.method} #{host}#{conn.request_path} answered by policy with #{status}")
+
+    Activity.record(
+      flow.session,
+      :request,
+      :deny,
+      "#{conn.method} #{host}#{conn.request_path} refused by policy",
+      %{method: conn.method, url: "#{host}#{conn.request_path}", host: host}
+    )
+
+    conn |> merge_resp_headers(headers) |> send_resp(status, body)
+  end
+
+  defp refuse_private(conn, flow, host) do
+    Logger.warning("#{flow.session}: refused #{conn.method} to #{host}, a private address")
+
+    Activity.record(
+      flow.session,
+      :request,
+      403,
+      "#{conn.method} #{host}#{conn.request_path} refused: private address",
+      %{method: conn.method, url: "#{host}#{conn.request_path}", host: host}
+    )
+
+    send_resp(conn, 403, "#{Horizon.label()}: #{host} is on a private network\n")
   end
 
   # The name comes from the guest, and the request is made from the

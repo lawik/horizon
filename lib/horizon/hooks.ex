@@ -78,7 +78,16 @@ defmodule Horizon.Hooks do
   @callback git_authorize(session(), host :: String.t(), :fetch | :push, repo :: String.t()) ::
               {:ok, git_upstream()} | {:deny, String.t()}
 
-  @optional_callbacks git_authorize: 4
+  @doc """
+  Looks at an intercepted request before it is relayed, and may answer it
+  instead: `{:respond, status, headers, body}` goes back to the guest and
+  nothing is sent upstream. `path` includes the query string. Optional:
+  without it every request is relayed.
+  """
+  @callback check_request(session(), method :: String.t(), host :: String.t(), path :: String.t()) ::
+              :allow | {:respond, 100..599, headers(), iodata()}
+
+  @optional_callbacks git_authorize: 4, check_request: 4
 
   @doc """
   Announces an event, for UIs to follow without polling:
