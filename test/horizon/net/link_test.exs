@@ -1,0 +1,201 @@
+defmodule Horizon.Net.LinkTest do
+  @moduledoc """
+  Drives the network stack the way a VM would: this test is the guest,
+  speaking raw frames over the link socket.
+  """
+  use ExUnit.Case, async: true
+
+  alias Horizon.Net.Link
+  alias Horizon.Net.Packet
+
+  @guest_mac <<0x52, 0x54, 0, 1, 2, 3>>
+  @guest_ip <<10, 0, 2, 15>>
+  @gateway_ip <<10, 0, 2, 2>>
+  @remote_ip <<93, 184, 216, 34>>
+
+  setup do
+    path = Path.join(System.tmp_dir!(), "gnd-link-#{System.unique_integer([:positive])}.sock")
+    {:ok, echo} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, echo_port} = :inet.port(echo)
+    test = self()
+
+    router = fn flow ->
+      send(test, {:routed, flow})
+      if flow.dst_port == 9, do: :reject, else: {:connect, {127, 0, 0, 1}, echo_port, nil}
+    end
+
+    link =
+      start_supervised!(
+        {Link,
+         socket_path: path,
+         session: "test",
+         guest_ip: @guest_ip,
+         gateway_ip: @gateway_ip,
+         guest_mac: @guest_mac,
+         router: router}
+      )
+
+    {:ok, guest} = :gen_tcp.connect({:local, path}, 0, [:binary, packet: 4, active: false])
+    wait_until(fn -> Link.up?(link) end)
+    %{guest: guest, link: link, echo: echo}
+  end
+
+  test "answers ARP for any address but the guest's own", %{guest: guest} do
+    arp = fn target ->
+      <<0xFFFFFFFFFFFF::48, @guest_mac::binary, 0x0806::16, 1::16, 0x0800::16, 6, 4, 1::16, @guest_mac::binary,
+        @guest_ip::binary, 0::48, target::binary>>
+    end
+
+    :ok = :gen_tcp.send(guest, arp.(@guest_ip))
+    :ok = :gen_tcp.send(guest, arp.(@remote_ip))
+    {:ok, reply} = :gen_tcp.recv(guest, 0, 1_000)
+
+    assert <<@guest_mac::binary, gateway_mac::binary-6, 0x0806::16, _::binary-6, 2::16, gateway_mac::binary-6,
+             @remote_ip::binary, _::binary>> = reply
+  end
+
+  test "terminates a guest connection, routes it on its first bytes and relays both ways", %{guest: guest, echo: echo} do
+    send_tcp(guest, 80, %{seq: 1000, ack: 0, flags: [:syn], options: %{mss: 1460, wscale: 7}})
+    syn_ack = recv_tcp(guest)
+    assert syn_ack.flags == [:syn, :ack]
+    assert syn_ack.ack == 1001
+    assert syn_ack.options.mss == 1460
+
+    request = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    send_tcp(guest, 80, %{seq: 1001, ack: syn_ack.seq + 1, flags: [:ack, :psh], payload: request})
+
+    assert_receive {:routed, %{kind: :http, host: "example.com", dst_ip: @remote_ip, dst_port: 80, session: "test"}}
+    {:ok, upstream} = :gen_tcp.accept(echo, 1_000)
+    assert {:ok, ^request} = :gen_tcp.recv(upstream, byte_size(request), 1_000)
+
+    # Larger than one segment, so it has to be cut up and acknowledged.
+    response = :binary.copy("0123456789", 500)
+    :ok = :gen_tcp.send(upstream, response)
+    :ok = :gen_tcp.close(upstream)
+
+    {received, fin} = collect(guest, 80, syn_ack.seq + 1, 1001 + byte_size(request), <<>>)
+    assert received == response
+
+    # The guest closes its half too, and the connection is over.
+    send_tcp(guest, 80, %{seq: 1001 + byte_size(request), ack: fin.seq + 1, flags: [:fin, :ack]})
+    assert recv_tcp(guest).flags == [:ack]
+  end
+
+  test "a rejected route resets the connection", %{guest: guest} do
+    send_tcp(guest, 9, %{seq: 5, ack: 0, flags: [:syn]})
+    syn_ack = recv_tcp(guest)
+    send_tcp(guest, 9, %{seq: 6, ack: syn_ack.seq + 1, flags: [:ack, :psh], payload: "\x00\x01\x02\x03\x04"})
+    assert_receive {:routed, %{kind: :unknown, dst_port: 9}}
+    assert :rst in recv_until(guest, &(:rst in &1.flags)).flags
+  end
+
+  test "segments for no known connection are reset", %{guest: guest} do
+    send_tcp(guest, 80, %{seq: 77, ack: 88, flags: [:ack], payload: "stray"})
+    reset = recv_tcp(guest)
+    assert reset.flags == [:rst]
+    assert reset.seq == 88
+  end
+
+  test "connects from the host to a port on the guest", %{guest: guest, link: link} do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    {:ok, client} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+    {:ok, accepted} = :gen_tcp.accept(listener, 1_000)
+    :ok = Link.open(link, 22, accepted)
+
+    {:tcp, ip, syn} = guest |> recv_frame() |> Packet.parse()
+    assert ip.src == @gateway_ip
+    assert syn.flags == [:syn]
+    assert syn.dst_port == 22
+
+    reply = fn segment ->
+      segment = Map.merge(%{src_port: 22, dst_port: syn.src_port, window: 65_535}, segment)
+      :ok = :gen_tcp.send(guest, Packet.tcp_frame(@guest_mac, <<0::48>>, @guest_ip, @gateway_ip, segment))
+    end
+
+    reply.(%{seq: 500, ack: syn.seq + 1, flags: [:syn, :ack], options: %{mss: 1460}})
+    assert recv_tcp(guest).flags == [:ack]
+
+    reply.(%{seq: 501, ack: syn.seq + 1, flags: [:ack, :psh], payload: "SSH-2.0-test\r\n"})
+    assert {:ok, "SSH-2.0-test\r\n"} = :gen_tcp.recv(client, 0, 1_000)
+
+    :ok = :gen_tcp.send(client, "hello guest")
+    assert recv_until(guest, &(&1.payload != "")).payload == "hello guest"
+  end
+
+  test "leases the guest its address over DHCP, broadcast while it has none", %{guest: guest} do
+    discover = Horizon.Net.DhcpTest.message(1, broadcast: true)
+    :ok = :gen_tcp.send(guest, udp(<<0::32>>, <<255, 255, 255, 255>>, 68, 67, discover))
+
+    assert <<0xFFFFFFFFFFFF::48, _src::binary-6, _rest::binary>> = frame = recv_frame(guest)
+
+    assert {:udp, %{src: @gateway_ip, dst: <<255, 255, 255, 255>>}, %{src_port: 67, dst_port: 68, payload: payload}} =
+             Packet.parse(frame)
+
+    offer = Horizon.Net.DhcpTest.parse(payload)
+    assert offer.yiaddr == @guest_ip
+    assert offer.options[53] == <<2>>
+  end
+
+  test "tells the time to NTP requests, whatever server they were sent to", %{guest: guest} do
+    request = <<0::2, 4::3, 3::3, 0::size(39 * 8), 42::64>>
+    :ok = :gen_tcp.send(guest, udp(@guest_ip, @remote_ip, 40_123, 123, request))
+
+    assert {:udp, %{src: @remote_ip, dst: @guest_ip}, %{src_port: 123, dst_port: 40_123, payload: reply}} =
+             guest |> recv_frame() |> Packet.parse()
+
+    assert <<0::2, 4::3, 4::3, _::binary-23, 42::64, seconds::32, _::binary>> = reply
+    assert_in_delta seconds - 2_208_988_800, System.os_time(:second), 2
+  end
+
+  defp udp(src_ip, dst_ip, src_port, dst_port, payload),
+    do: Packet.udp_frame(@guest_mac, <<0xFFFFFFFFFFFF::48>>, src_ip, dst_ip, src_port, dst_port, payload)
+
+  defp send_tcp(guest, dst_port, segment) do
+    segment = Map.merge(%{src_port: 40_000, dst_port: dst_port, window: 65_535}, segment)
+    :ok = :gen_tcp.send(guest, Packet.tcp_frame(@guest_mac, <<0::48>>, @guest_ip, @remote_ip, segment))
+  end
+
+  defp recv_frame(guest) do
+    {:ok, frame} = :gen_tcp.recv(guest, 0, 2_000)
+    frame
+  end
+
+  defp recv_tcp(guest) do
+    {:tcp, _ip, tcp} = guest |> recv_frame() |> Packet.parse()
+    tcp
+  end
+
+  defp recv_until(guest, match?) do
+    tcp = recv_tcp(guest)
+    if match?.(tcp), do: tcp, else: recv_until(guest, match?)
+  end
+
+  # Plays a receiving guest: acknowledges data as it arrives until the FIN.
+  defp collect(guest, dst_port, expected_seq, own_seq, acc) do
+    tcp = recv_tcp(guest)
+    acc = if tcp.seq == expected_seq, do: acc <> tcp.payload, else: acc
+    next = expected_seq + byte_size(tcp.payload)
+
+    cond do
+      :fin in tcp.flags ->
+        send_tcp(guest, dst_port, %{seq: own_seq, ack: next + 1, flags: [:ack]})
+        {acc, %{tcp | seq: next}}
+
+      tcp.payload != "" ->
+        send_tcp(guest, dst_port, %{seq: own_seq, ack: next, flags: [:ack]})
+        collect(guest, dst_port, next, own_seq, acc)
+
+      true ->
+        collect(guest, dst_port, next, own_seq, acc)
+    end
+  end
+
+  defp wait_until(check, attempts \\ 100) do
+    cond do
+      check.() -> :ok
+      attempts == 0 -> flunk("condition never became true")
+      true -> Process.sleep(10) && wait_until(check, attempts - 1)
+    end
+  end
+end

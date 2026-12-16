@@ -1,0 +1,77 @@
+defmodule Horizon.TestHooks do
+  @moduledoc """
+  A `Horizon.Hooks` for tests, set from the test process with `put/2`
+  and back to its defaults with `reset/0`. Like a real one, it answers
+  from `:persistent_term`.
+  """
+
+  @behaviour Horizon.Hooks
+
+  alias Horizon.Rules
+
+  @defaults %{
+    rules: [],
+    headers: [],
+    defaults: %{tls: :mitm, http: :mitm, unknown: :passthrough},
+    settings: %{allow_private_networks: false, capture_traffic: false, capture_body_kb: 1024, capture_memory_mb: 256},
+    control_plane_port: nil,
+    listener: nil
+  }
+
+  @doc "Back to the defaults: no rules, no headers, capture off, private networks denied."
+  def reset(), do: :persistent_term.put(__MODULE__, @defaults)
+
+  @doc "Host rules as `{pattern, action}`."
+  def put_rules(rules), do: update(:rules, Rules.compile(rules))
+
+  @doc "Header rules as `{pattern, header, value}`."
+  def put_headers(headers),
+    do: update(:headers, for({host, name, value} <- headers, do: {Rules.pattern(host), String.downcase(name), value}))
+
+  def put_setting(key, value), do: update(:settings, Map.put(state().settings, key, value))
+  def put_control_plane_port(port), do: update(:control_plane_port, port)
+
+  @doc "Sends every broadcast to `pid` as `{:broadcast, topic, message}`."
+  def listen(pid), do: update(:listener, pid)
+
+  defp update(key, value), do: :persistent_term.put(__MODULE__, Map.put(state(), key, value))
+  defp state(), do: :persistent_term.get(__MODULE__, @defaults)
+
+  @impl true
+  def decide(_session, kind, host, _port) do
+    case Rules.match(state().rules, host) do
+      nil -> if kind == :dns, do: :allow, else: state().defaults[kind]
+      :deny -> :deny
+      _action when kind == :dns -> :allow
+      action -> action
+    end
+  end
+
+  @impl true
+  def apply_headers(headers, _session, host) do
+    for {pattern, name, value} <- state().headers, Regex.match?(pattern, host), reduce: headers do
+      headers -> [{name, value} | List.keydelete(headers, name, 0)]
+    end
+  end
+
+  @impl true
+  def injected_headers(_session, host),
+    do: for({pattern, name, _value} <- state().headers, Regex.match?(pattern, host), uniq: true, do: name)
+
+  @impl true
+  def injected_values(_session, host),
+    do: for({pattern, _name, value} <- state().headers, Regex.match?(pattern, host), uniq: true, do: value)
+
+  @impl true
+  def setting(key), do: Map.fetch!(state().settings, key)
+
+  @impl true
+  def control_plane?(address, port),
+    do: port == state().control_plane_port and (match?({127, _, _, _}, address) or Horizon.Net.host_address?(address))
+
+  @impl true
+  def broadcast(topic, message) do
+    if pid = state().listener, do: send(pid, {:broadcast, topic, message})
+    :ok
+  end
+end

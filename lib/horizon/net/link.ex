@@ -1,0 +1,336 @@
+defmodule Horizon.Net.Link do
+  @moduledoc """
+  The host end of one guest's network cable.
+
+  The VMM connects the guest's virtio-net device to a unix socket this
+  process listens on (QEMU's `-netdev stream`), and every Ethernet frame
+  the guest sends arrives here, prefixed with its length. There is no
+  tap device, bridge or route on the host: the guest's whole network is
+  this process, so nothing leaves the VM without passing through code in
+  this application.
+
+  The link answers ARP for every address, so the guest sends everything
+  to us whatever it thinks it is talking to. TCP connections each get a
+  `Horizon.Net.Conn`, DNS queries go to `Horizon.Net.Dns`, DHCP to
+  `Horizon.Net.Dhcp`, NTP to `Horizon.Net.Sntp`, pings are answered
+  locally, and anything else is dropped. That includes QUIC on purpose,
+  since clients fall back to TCP, which can be inspected.
+
+  ## Options
+
+    * `:socket_path` (required): where to listen for the VMM
+    * `:guest_mac` (required): the guest NIC's MAC address, 6 bytes
+    * `:router` (required): called once per guest TCP connection with
+      its flow, see `Horizon.Proxy.Router.route/1`
+    * `:session`: what the guest is called in policy, activity and
+      capture
+    * `:guest_ip`, `:gateway_ip`, `:netmask`, `:mtu`: the addressing,
+      `Horizon.Net`'s by default
+    * `:lease_seconds`: the DHCP lease, a day by default
+    * `:pcap`: a path to write every frame in either direction to, for
+      reading with tcpdump or Wireshark
+    * `:name`: to register the process under
+  """
+
+  use GenServer
+
+  alias Horizon.Net.Conn
+  alias Horizon.Net.Dhcp
+  alias Horizon.Net.Dns
+  alias Horizon.Net.Packet
+  alias Horizon.Net.Sntp
+
+  @gateway_mac <<0x52, 0x54, 0x00, 0x67, 0x6E, 0x64>>
+  @frames_per_wakeup 200
+  @first_local_port 49_152
+
+  @type option ::
+          {:socket_path, Path.t()}
+          | {:session, String.t()}
+          | {:guest_ip, Packet.ip()}
+          | {:gateway_ip, Packet.ip()}
+          | {:guest_mac, Packet.mac()}
+          | {:router, (map() -> Conn.route())}
+          | {:netmask, Packet.ip()}
+          | {:mtu, pos_integer()}
+          | {:lease_seconds, pos_integer()}
+          | {:pcap, Path.t() | nil}
+          | {:name, GenServer.name()}
+
+  @doc "Sends a frame to the guest over `link`, the map connections are given."
+  @spec transmit(Conn.link(), iodata()) :: :ok | {:error, term()}
+  def transmit(%{pcap: nil, socket: socket}, frame), do: :gen_tcp.send(socket, frame)
+
+  def transmit(%{pcap: pcap, socket: socket}, frame) do
+    capture(pcap, frame)
+    :gen_tcp.send(socket, frame)
+  end
+
+  defp capture(pcap, frame) do
+    size = IO.iodata_length(frame)
+    now = System.os_time(:microsecond)
+
+    IO.binwrite(pcap, [
+      <<div(now, 1_000_000)::little-32, rem(now, 1_000_000)::little-32, size::little-32, size::little-32>>,
+      frame
+    ])
+  end
+
+  defp open_capture(nil), do: nil
+
+  defp open_capture(path) do
+    pcap = File.open!(path, [:write, :binary])
+
+    IO.binwrite(
+      pcap,
+      <<0xA1B2C3D4::little-32, 2::little-16, 4::little-16, 0::32, 0::32, 65_535::little-32, 1::little-32>>
+    )
+
+    pcap
+  end
+
+  @spec start_link([option()]) :: GenServer.on_start()
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
+
+  @doc """
+  Opens a TCP connection from the host to `port` on the guest and
+  bridges it to `socket`, an accepted host socket the caller owns.
+  """
+  @spec open(GenServer.server(), :inet.port_number(), port()) :: :ok | {:error, term()}
+  def open(link, port, socket) do
+    with {:ok, conn} <- GenServer.call(link, {:open, port}),
+         :ok <- :gen_tcp.controlling_process(socket, conn) do
+      send(conn, {:host_socket, socket})
+      :ok
+    end
+  end
+
+  @doc "Whether the VMM is currently connected."
+  @spec up?(GenServer.server()) :: boolean()
+  def up?(link), do: GenServer.call(link, :up?)
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    path = Keyword.fetch!(opts, :socket_path)
+    File.rm(path)
+
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, packet: 4, active: false, ifaddr: {:local, path}, backlog: 4])
+
+    File.chmod(path, 0o600)
+    link = self()
+    spawn_link(fn -> accept_loop(listener, link) end)
+
+    {:ok,
+     %{
+       listener: listener,
+       path: path,
+       pcap: open_capture(Keyword.get(opts, :pcap)),
+       socket: nil,
+       session: Keyword.get(opts, :session),
+       guest_ip: Keyword.get(opts, :guest_ip, Horizon.Net.guest_ip()),
+       gateway_ip: Keyword.get(opts, :gateway_ip, Horizon.Net.gateway_ip()),
+       netmask: Keyword.get(opts, :netmask, Horizon.Net.netmask()),
+       guest_mac: Keyword.fetch!(opts, :guest_mac),
+       router: Keyword.fetch!(opts, :router),
+       mtu: Keyword.get(opts, :mtu, Horizon.Net.mtu()),
+       lease_seconds: Keyword.get(opts, :lease_seconds, 86_400),
+       conns: %{},
+       keys: %{},
+       next_port: @first_local_port
+     }}
+  end
+
+  defp accept_loop(listener, link) do
+    case :gen_tcp.accept(listener) do
+      {:ok, socket} ->
+        :ok = :gen_tcp.controlling_process(socket, link)
+        send(link, {:link_up, socket})
+        accept_loop(listener, link)
+
+      {:error, _closed} ->
+        :ok
+    end
+  end
+
+  @impl true
+  def handle_call({:open, _port}, _from, %{socket: nil} = state), do: {:reply, {:error, :link_down}, state}
+
+  def handle_call({:open, port}, _from, state) do
+    local = state.next_port
+    next = if local >= 65_535, do: @first_local_port, else: local + 1
+    key = {port, state.gateway_ip, local}
+    {:ok, conn} = start_conn(state, key, :connect)
+    {:reply, {:ok, conn}, track(%{state | next_port: next}, key, conn)}
+  end
+
+  def handle_call(:up?, _from, state), do: {:reply, state.socket != nil, state}
+
+  @impl true
+  def handle_info({:link_up, socket}, state) do
+    # A reconnecting VMM replaces the old cable; connections on it are gone.
+    state = drop_socket(state)
+    :inet.setopts(socket, active: @frames_per_wakeup, sndbuf: 1_048_576, recbuf: 1_048_576, send_timeout: 30_000)
+    {:noreply, %{state | socket: socket}}
+  end
+
+  def handle_info({:tcp, socket, frame}, %{socket: socket} = state) do
+    if state.pcap, do: capture(state.pcap, frame)
+    {:noreply, handle_frame(state, frame)}
+  end
+
+  def handle_info({:tcp_passive, socket}, %{socket: socket} = state) do
+    :inet.setopts(socket, active: @frames_per_wakeup)
+    {:noreply, state}
+  end
+
+  def handle_info({:tcp_closed, socket}, %{socket: socket} = state), do: {:noreply, drop_socket(state)}
+  def handle_info({:tcp_error, socket, _reason}, %{socket: socket} = state), do: {:noreply, drop_socket(state)}
+
+  def handle_info({:EXIT, pid, _reason}, state) do
+    case Map.pop(state.keys, pid) do
+      {nil, _keys} -> {:noreply, state}
+      {key, keys} -> {:noreply, %{state | keys: keys, conns: Map.delete(state.conns, key)}}
+    end
+  end
+
+  def handle_info(_other, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    :gen_tcp.close(state.listener)
+    File.rm(state.path)
+    :ok
+  end
+
+  defp drop_socket(%{socket: nil} = state), do: state
+
+  defp drop_socket(state) do
+    :gen_tcp.close(state.socket)
+    for pid <- Map.keys(state.keys), do: Process.exit(pid, :shutdown)
+    %{state | socket: nil}
+  end
+
+  defp handle_frame(state, frame) do
+    case Packet.parse(frame) do
+      {:tcp, ip, tcp} ->
+        handle_tcp(state, ip, tcp)
+
+      {:arp_request, arp} ->
+        handle_arp(state, arp)
+
+      {:udp, ip, %{dst_port: 53} = udp} ->
+        handle_dns(state, ip, udp)
+
+      {:udp, _ip, %{src_port: 68, dst_port: 67} = udp} ->
+        handle_dhcp(state, udp)
+
+      {:udp, ip, %{dst_port: 123} = udp} ->
+        handle_ntp(state, ip, udp)
+
+      {:icmp_echo, ip, echo} ->
+        reply(state, Packet.icmp_echo_reply_frame(@gateway_mac, state.guest_mac, ip.dst, ip.src, echo))
+
+      _other ->
+        state
+    end
+  end
+
+  # Gratuitous and duplicate-address probes must go unanswered, or the
+  # guest concludes its own address is taken.
+  defp handle_arp(state, %{spa: spa, tpa: tpa} = arp)
+       when tpa != spa and tpa != state.guest_ip and spa != <<0, 0, 0, 0>>,
+       do: reply(state, Packet.arp_reply(@gateway_mac, tpa, arp.sha, spa))
+
+  defp handle_arp(state, _arp), do: state
+
+  defp handle_tcp(state, ip, tcp) do
+    key = {tcp.src_port, ip.dst, tcp.dst_port}
+
+    case state.conns do
+      %{^key => conn} ->
+        Conn.segment(conn, tcp)
+        state
+
+      _none ->
+        cond do
+          :syn in tcp.flags and :ack not in tcp.flags ->
+            {:ok, conn} = start_conn(state, key, {:accept, tcp, state.router})
+            track(state, key, conn)
+
+          :rst in tcp.flags ->
+            state
+
+          true ->
+            refuse(state, ip, tcp)
+        end
+    end
+  end
+
+  defp start_conn(state, {guest_port, remote_ip, remote_port}, mode) do
+    Conn.start_link(
+      link: wire(state),
+      session: state.session,
+      guest_ip: state.guest_ip,
+      guest_port: guest_port,
+      remote_ip: remote_ip,
+      remote_port: remote_port,
+      mode: mode
+    )
+  end
+
+  defp track(state, key, conn),
+    do: %{state | conns: Map.put(state.conns, key, conn), keys: Map.put(state.keys, conn, key)}
+
+  defp refuse(state, ip, tcp) do
+    segment = %{src_port: tcp.dst_port, dst_port: tcp.src_port, seq: tcp.ack, ack: 0, flags: [:rst], window: 0}
+    reply(state, Packet.tcp_frame(@gateway_mac, state.guest_mac, ip.dst, ip.src, segment))
+  end
+
+  defp handle_dns(state, ip, udp) do
+    %{guest_mac: guest_mac, session: session} = state
+    wire = wire(state)
+
+    Task.start(fn ->
+      with {:ok, answer} <- Dns.answer(session, udp.payload) do
+        frame = Packet.udp_frame(@gateway_mac, guest_mac, ip.dst, ip.src, 53, udp.src_port, answer)
+        transmit(wire, frame)
+      end
+    end)
+
+    state
+  end
+
+  defp handle_dhcp(state, udp) do
+    config = Map.take(state, [:guest_ip, :gateway_ip, :netmask, :mtu, :lease_seconds])
+
+    case Dhcp.answer(udp.payload, config) do
+      {:reply, %{dst_ip: dst_ip, broadcast?: broadcast?, payload: payload}} ->
+        dst_mac = if broadcast?, do: <<0xFFFFFFFFFFFF::48>>, else: state.guest_mac
+        reply(state, Packet.udp_frame(@gateway_mac, dst_mac, state.gateway_ip, dst_ip, 67, 68, payload))
+
+      :ignore ->
+        state
+    end
+  end
+
+  # Answered as whatever address it was sent to: see `Horizon.Net.Sntp`.
+  defp handle_ntp(state, ip, udp) do
+    case Sntp.answer(udp.payload, System.os_time(:nanosecond)) do
+      {:ok, answer} ->
+        reply(state, Packet.udp_frame(@gateway_mac, state.guest_mac, ip.dst, ip.src, 123, udp.src_port, answer))
+
+      :ignore ->
+        state
+    end
+  end
+
+  defp reply(state, frame) do
+    transmit(wire(state), frame)
+    state
+  end
+
+  defp wire(state),
+    do: %{socket: state.socket, pcap: state.pcap, guest_mac: state.guest_mac, gateway_mac: @gateway_mac, mtu: state.mtu}
+end
