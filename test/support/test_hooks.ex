@@ -12,9 +12,10 @@ defmodule Horizon.TestHooks do
   @defaults %{
     rules: [],
     headers: [],
-    defaults: %{tls: :mitm, http: :mitm, unknown: :passthrough},
+    defaults: %{tls: :mitm, http: :mitm, ssh: :passthrough, unknown: :passthrough},
     settings: %{allow_private_networks: false, capture_traffic: false, capture_body_kb: 1024, capture_memory_mb: 256},
     control_plane_port: nil,
+    git: nil,
     listener: nil
   }
 
@@ -33,6 +34,9 @@ defmodule Horizon.TestHooks do
 
   def put_setting(key, value), do: update(:settings, Map.put(state().settings, key, value))
   def put_control_plane_port(port), do: update(:control_plane_port, port)
+
+  @doc "Answers git_authorize/4 with `fun`, given (session, host, access, repo)."
+  def put_git(fun), do: update(:git, fun)
 
   @doc "Sends every broadcast to `pid` as `{:broadcast, topic, message}`."
   def listen(pid), do: update(:listener, pid)
@@ -71,6 +75,14 @@ defmodule Horizon.TestHooks do
   @impl true
   def control_plane?(address, port),
     do: port == state().control_plane_port and (match?({127, _, _, _}, address) or Horizon.Net.host_address?(address))
+
+  @impl true
+  def git_authorize(session, host, access, repo) do
+    case state().git do
+      nil -> {:deny, "no git here"}
+      fun -> fun.(session, host, access, repo)
+    end
+  end
 
   @impl true
   def broadcast(topic, message) do

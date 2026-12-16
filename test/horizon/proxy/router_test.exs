@@ -44,4 +44,17 @@ defmodule Horizon.Proxy.RouterTest do
     {:connect, _address, _port, observer} = Router.preroute(syn(<<93, 184, 216, 34>>, 443))
     assert observer.(%{syn(<<93, 184, 216, 34>>, 443) | kind: :tls, host: "evil.example"}) == :reject
   end
+
+  test "an interception rule on a connection that cannot be intercepted is still kept off private addresses" do
+    TestHooks.put_defaults(%{unknown: :mitm})
+    assert Router.route(%{syn(<<192, 168, 1, 1>>, 22) | kind: :unknown}) == :reject
+  end
+
+  test "SSH to a host with the git action goes to the git door; other kinds pass" do
+    TestHooks.put_rules([{"github.com", :git}])
+    ssh = %{syn(<<140, 82, 121, 4>>, 22) | kind: :ssh, host: "github.com"}
+    assert {:connect, {127, 0, 0, 1}, port, _register} = Router.route(ssh)
+    assert port == Horizon.Git.Ssh.port()
+    assert {:connect, {140, 82, 121, 4}, 443, nil} = Router.route(%{ssh | kind: :unknown, dst_port: 443})
+  end
 end

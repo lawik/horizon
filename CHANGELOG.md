@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- The git door (`Horizon.Git.Ssh`): SSH connections the policy gives the
+  new `:git` action are served by an SSH server in the data plane instead
+  of reaching the forge. Each `git-upload-pack` / `git-receive-pack` is
+  put to the new optional `git_authorize/4` hook, with the guest known by
+  its link, not its key; allowed, it is relayed to the real forge logged
+  in with a key the embedding application holds, the forge's host key
+  checked against pinned fingerprints. The guest never holds the forge
+  key. Its host key is in `<ca_dir>/ssh`.
+- SSH is recognised by its client banner: a new connection kind, `:ssh`,
+  which `decide/4` is asked about. Implementations must answer for it.
+- Fix: a `:mitm` decision for a connection that cannot be intercepted
+  (neither TLS nor HTTP) became a passthrough without the private-network
+  check, so it could reach the host's local network.
 - Connections can be decided on the guest's SYN (`Horizon.Proxy.Router.preroute/1`,
   given to a link as `:preroute`). When the policy passes every kind of
   connection to a name through, the upstream is connected before the

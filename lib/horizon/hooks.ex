@@ -11,13 +11,16 @@ defmodule Horizon.Hooks do
   """
 
   @type session :: String.t() | nil
-  @type action :: :mitm | :passthrough | :deny
-  @type kind :: :tls | :http | :unknown | :dns
+  @type action :: :mitm | :passthrough | :deny | :git
+  @type kind :: :tls | :http | :ssh | :unknown | :dns
   @type headers :: [{String.t(), String.t()}]
 
   @doc """
   What to do with a connection of `kind` to `host` on `port`. For
-  `:dns`, anything but `:deny` lets the name resolve. `host` is `nil`
+  `:dns`, anything but `:deny` lets the name resolve. `:git` sends an
+  `:ssh` connection to the git door (`Horizon.Git.Ssh`), which serves git
+  fetches and pushes as `git_authorize/4` allows; for any other kind it
+  means passthrough. `host` is `nil`
   when nothing named the destination.
   """
   @callback decide(session(), kind(), host :: String.t() | nil, :inet.port_number()) :: action() | :allow
@@ -51,6 +54,31 @@ defmodule Horizon.Hooks do
   the policy says.
   """
   @callback control_plane?(:inet.ip4_address(), :inet.port_number()) :: boolean()
+
+  @typedoc """
+  Where an authorized git operation is relayed to: the forge's SSH
+  endpoint, the user to log in as, the private key to log in with (PEM,
+  OpenSSH or PKCS#8), and the SHA256 fingerprints its host key may have
+  (`"SHA256:..."`, as `ssh-keygen -l` prints them).
+  """
+  @type git_upstream :: %{
+          host: String.t(),
+          port: :inet.port_number(),
+          user: String.t(),
+          key: String.t(),
+          fingerprints: [String.t()]
+        }
+
+  @doc """
+  Whether `session` may `fetch` or `push` `repo` (`owner/name`, no
+  `.git`) on `host`, a forge its connection was sent to the git door for
+  (the `:git` action). Optional: without it every git operation is
+  refused. The message of a refusal is shown to the guest's git.
+  """
+  @callback git_authorize(session(), host :: String.t(), :fetch | :push, repo :: String.t()) ::
+              {:ok, git_upstream()} | {:deny, String.t()}
+
+  @optional_callbacks git_authorize: 4
 
   @doc """
   Announces an event, for UIs to follow without polling:

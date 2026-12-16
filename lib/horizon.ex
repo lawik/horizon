@@ -30,7 +30,8 @@ defmodule Horizon do
   ## Options
 
     * `:ca_dir` (required): where the interception CA's certificate and
-      key live, created on first start. The key never leaves it.
+      key live, created on first start, and the git door's SSH host key
+      (`ssh/`). The keys never leave it.
   """
 
   use Supervisor
@@ -57,7 +58,8 @@ defmodule Horizon do
 
     children = [
       Horizon.Activity,
-      {Horizon.Proxy, Keyword.take(opts, [:ca_dir])}
+      {Horizon.Proxy, Keyword.take(opts, [:ca_dir])},
+      {Horizon.Git.Ssh, dir: Path.join(Keyword.fetch!(opts, :ca_dir), "ssh")}
     ]
 
     Supervisor.init(children, strategy: :one_for_one)

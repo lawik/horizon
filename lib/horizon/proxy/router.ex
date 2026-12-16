@@ -12,6 +12,7 @@ defmodule Horizon.Proxy.Router do
     * `:passthrough` connects straight to the address the guest dialled.
       The connection is attributed and logged but not opened.
     * `:deny` resets it.
+    * `:git` sends an SSH connection to the git door (`Horizon.Git.Ssh`).
 
   `preroute/1` is the same decision taken earlier, on the guest's SYN,
   from the name the guest resolved the address as: when the policy's
@@ -20,6 +21,7 @@ defmodule Horizon.Proxy.Router do
   """
 
   alias Horizon.Activity
+  alias Horizon.Git.Ssh, as: GitDoor
   alias Horizon.Net
   alias Horizon.Net.Dns
   alias Horizon.Net.Packet
@@ -38,6 +40,7 @@ defmodule Horizon.Proxy.Router do
       {:deny, _kind} -> :reject
       {:mitm, :tls} -> {:connect, {127, 0, 0, 1}, Proxy.port(:tls), &Flows.register(&1, flow)}
       {:mitm, :http} -> {:connect, {127, 0, 0, 1}, Proxy.port(:http), &Flows.register(&1, flow)}
+      {:git, :ssh} -> {:connect, {127, 0, 0, 1}, GitDoor.port(), &Flows.register(&1, flow)}
       {_passthrough, _kind} -> {:connect, List.to_tuple(:binary.bin_to_list(flow.dst_ip)), flow.dst_port, nil}
     end
   end
@@ -60,7 +63,7 @@ defmodule Horizon.Proxy.Router do
   @spec preroute(map()) :: Horizon.Net.Conn.preroute()
   def preroute(flow) do
     flow = %{flow | host: Dns.name_for(flow.session, flow.dst_ip)}
-    actions = for kind <- [:tls, :http, :unknown], uniq: true, do: decide(%{flow | kind: kind})
+    actions = for kind <- [:tls, :http, :ssh, :unknown], uniq: true, do: decide(%{flow | kind: kind})
 
     case actions do
       [:passthrough] ->
@@ -103,25 +106,25 @@ defmodule Horizon.Proxy.Router do
   end
 
   defp decide(flow) do
-    action = Horizon.hooks().decide(flow.session, flow.kind, flow.host, flow.dst_port)
+    action = effective(Horizon.hooks().decide(flow.session, flow.kind, flow.host, flow.dst_port), flow.kind)
 
     cond do
-      flow.dst_ip == Net.gateway_ip() ->
-        :deny
-
-      Net.control_plane?(flow.dst_ip, flow.dst_port) ->
-        :deny
-
-      # Passed through, a guest could otherwise talk to the host's
-      # loopback services and to everything on its local network.
-      action == :passthrough and Net.private?(flow.dst_ip) and not Horizon.hooks().setting(:allow_private_networks) ->
-        :deny
-
-      action == :mitm and flow.kind == :unknown ->
-        :passthrough
-
-      true ->
-        action
+      flow.dst_ip == Net.gateway_ip() -> :deny
+      Net.control_plane?(flow.dst_ip, flow.dst_port) -> :deny
+      action == :passthrough and private_refused?(flow.dst_ip) -> :deny
+      true -> action
     end
   end
+
+  # What an action means for a kind of connection: only TLS and HTTP can
+  # be intercepted, and only SSH goes to the git door; anything else is
+  # connected as it is. Settled before the checks below, so a connection
+  # that ends up passed through is checked like one the policy passed.
+  defp effective(:mitm, kind) when kind in [:unknown, :ssh], do: :passthrough
+  defp effective(:git, kind) when kind != :ssh, do: :passthrough
+  defp effective(action, _kind), do: action
+
+  # Passed through, a guest could otherwise talk to the host's loopback
+  # services and to everything on its local network.
+  defp private_refused?(ip), do: Net.private?(ip) and not Horizon.hooks().setting(:allow_private_networks)
 end

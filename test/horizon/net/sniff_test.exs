@@ -39,8 +39,13 @@ defmodule Horizon.Net.SniffTest do
   end
 
   test "anything else is unknown" do
-    assert Sniff.classify("SSH-2.0-OpenSSH_9.6\r\n") == :unknown
     assert Sniff.classify(<<0, 1, 2, 3>>) == :unknown
     assert Sniff.classify("GETAWAY from here, this is not HTTP") == :unknown
+  end
+
+  test "an SSH client is known by its banner, even before all of it has arrived" do
+    assert Sniff.classify("SSH-2.0-OpenSSH_9.6\r\n") == {:ssh, %{host: nil}}
+    assert Sniff.classify("SSH") == :more
+    assert Sniff.classify("SSH-2") == {:ssh, %{host: nil}}
   end
 end

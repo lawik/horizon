@@ -18,7 +18,7 @@ defmodule Horizon.MixProject do
     ]
   end
 
-  def application(), do: [extra_applications: [:logger, :ssl, :public_key, :crypto]]
+  def application(), do: [extra_applications: [:logger, :ssl, :public_key, :crypto, :ssh]]
 
   def docs do
     [

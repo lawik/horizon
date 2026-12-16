@@ -34,6 +34,10 @@ defmodule Horizon.Proxy.Flows do
     GenServer.call(__MODULE__, {:register, port, flow})
   end
 
+  @doc "Registers `flow` for loopback port `port` until `flow.conn` exits."
+  @spec register_port(:inet.port_number(), flow()) :: :ok
+  def register_port(port, flow), do: GenServer.call(__MODULE__, {:register, port, flow})
+
   @doc "The flow that connected from loopback port `port`."
   @spec lookup(:inet.port_number()) :: flow() | nil
   def lookup(port) do

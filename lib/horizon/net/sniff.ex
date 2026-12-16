@@ -5,12 +5,14 @@ defmodule Horizon.Net.Sniff do
   This is what lets routing be transparent: nothing in the guest is told
   about a proxy, so the destination host has to come out of the traffic
   itself, from the TLS ClientHello's server name or an HTTP `Host`
-  header.
+  header. SSH is recognised by the banner its client sends first; it
+  names no host, so an SSH connection is attributed by DNS.
   """
 
   @type result ::
           {:tls, %{host: String.t() | nil, alpn: [String.t()]}}
           | {:http, %{host: String.t() | nil}}
+          | {:ssh, %{host: nil}}
           | :unknown
           | :more
 
@@ -35,6 +37,7 @@ defmodule Horizon.Net.Sniff do
   end
 
   def classify(<<22, 3, _rest::binary>>), do: :unknown
+  def classify(<<"SSH-", _rest::binary>>), do: {:ssh, %{host: nil}}
   def classify(data) when byte_size(data) < 8, do: if(printable_prefix?(data), do: :more, else: :unknown)
 
   def classify(data) do
@@ -46,7 +49,8 @@ defmodule Horizon.Net.Sniff do
     end
   end
 
-  defp printable_prefix?(data), do: data == <<>> or String.match?(data, ~r/\A[A-Z]+ ?\z/)
+  defp printable_prefix?(data),
+    do: data == <<>> or String.match?(data, ~r/\A[A-Z]+ ?\z/) or String.starts_with?("SSH-", data)
 
   defp http_host(data) do
     case Regex.run(~r/\r\nhost:[ \t]*([^\r\n]+?)[ \t]*\r\n/i, data) do
