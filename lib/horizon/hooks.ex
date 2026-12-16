@@ -105,7 +105,14 @@ defmodule Horizon.Hooks do
   """
   @callback resolve(session(), name :: String.t()) :: {:ok, :inet.ip4_address()} | :default
 
-  @optional_callbacks git_authorize: 4, check_request: 4, sign_request: 4, resolve: 2
+  @doc """
+  Names what in the guest sent a connection from `guest_ip`, for logs and
+  activity: for guests that give each of their programs (agents) a source
+  address of their own, within the guest's subnet. Nil when unknown.
+  """
+  @callback origin(session(), guest_ip :: :inet.ip4_address()) :: String.t() | nil
+
+  @optional_callbacks git_authorize: 4, check_request: 4, sign_request: 4, resolve: 2, origin: 2
 
   @doc """
   Announces an event, for UIs to follow without polling:

@@ -514,7 +514,9 @@ defmodule Horizon.Net.Conn do
       alpn: details[:alpn] || [],
       dst_ip: state.remote_ip,
       dst_port: state.remote_port,
+      guest_ip: state.guest_ip,
       guest_port: state.guest_port,
+      origin: Horizon.origin(state.session, List.to_tuple(:binary.bin_to_list(state.guest_ip))),
       conn: self()
     }
   end

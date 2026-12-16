@@ -117,14 +117,10 @@ defmodule Horizon.Proxy.Router do
 
   defp record(flow, action) do
     summary = "#{flow.kind} #{flow.host || "?"} (#{Packet.format_ip(flow.dst_ip)}:#{flow.dst_port})"
-    Logger.info("#{flow.session}: #{summary} -> #{action}")
+    Logger.info("#{Horizon.who(flow)}: #{summary} -> #{action}")
 
-    Activity.record(flow.session, :connection, action, summary, %{
-      kind: flow.kind,
-      host: flow.host,
-      ip: Packet.format_ip(flow.dst_ip),
-      port: flow.dst_port
-    })
+    details = %{kind: flow.kind, host: flow.host, ip: Packet.format_ip(flow.dst_ip), port: flow.dst_port}
+    Activity.record(flow.session, :connection, action, summary, Horizon.tag(details, flow))
   end
 
   defp decide(flow) do

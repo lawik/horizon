@@ -155,16 +155,16 @@ defmodule Horizon.Git.Channel do
         else: {:deny, "git is not served for #{flow.host}"}
 
     summary = "git #{service} #{flow.host}:#{repo}"
-    details = %{kind: :git, host: flow.host, repo: repo, service: service}
+    details = Horizon.tag(%{kind: :git, host: flow.host, repo: repo, service: service}, flow)
 
     case result do
       {:ok, upstream} ->
-        Logger.info("#{flow.session}: #{summary} -> allowed")
+        Logger.info("#{Horizon.who(flow)}: #{summary} -> allowed")
         Activity.record(flow.session, :request, :git, summary, details)
         {:ok, upstream}
 
       {:deny, message} ->
-        Logger.info("#{flow.session}: #{summary} -> denied")
+        Logger.info("#{Horizon.who(flow)}: #{summary} -> denied")
         Activity.record(flow.session, :request, :deny, summary, details)
         {:error, "#{Horizon.label()}: #{message}\n"}
     end

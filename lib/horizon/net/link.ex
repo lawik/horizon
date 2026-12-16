@@ -167,7 +167,7 @@ defmodule Horizon.Net.Link do
   def handle_call({:open, port}, _from, state) do
     local = state.next_port
     next = if local >= 65_535, do: @first_local_port, else: local + 1
-    key = {port, state.gateway_ip, local}
+    key = {state.guest_ip, port, state.gateway_ip, local}
     {:ok, conn} = start_conn(state, key, :connect)
     {:reply, {:ok, conn}, track(%{state | next_port: next}, key, conn)}
   end
@@ -256,9 +256,17 @@ defmodule Horizon.Net.Link do
 
   defp handle_arp(state, _arp), do: state
 
+  # Connections are told apart by the guest address they come from too: a
+  # guest may give its programs addresses of their own in its subnet, so
+  # what each sends can be told apart (Horizon.origin/2). Anything else
+  # it sends from is dropped.
   defp handle_tcp(state, ip, tcp) do
-    key = {tcp.src_port, ip.dst, tcp.dst_port}
+    key = {ip.src, tcp.src_port, ip.dst, tcp.dst_port}
 
+    if guest_address?(state, ip.src), do: handle_guest_tcp(state, key, ip, tcp), else: state
+  end
+
+  defp handle_guest_tcp(state, key, ip, tcp) do
     case state.conns do
       %{^key => conn} ->
         Conn.segment(conn, tcp)
@@ -279,11 +287,24 @@ defmodule Horizon.Net.Link do
     end
   end
 
-  defp start_conn(state, {guest_port, remote_ip, remote_port}, mode) do
+  # The guest's own address, or another in its subnet that is neither the
+  # gateway, the network nor the broadcast address.
+  defp guest_address?(state, address) do
+    <<a::32>> = address
+    <<guest::32>> = state.guest_ip
+    <<mask::32>> = state.netmask
+    host = Bitwise.band(a, Bitwise.bnot(mask))
+
+    address == state.guest_ip or
+      (Bitwise.band(a, mask) == Bitwise.band(guest, mask) and address != state.gateway_ip and
+         host != 0 and host != Bitwise.band(Bitwise.bnot(mask), 0xFFFFFFFF))
+  end
+
+  defp start_conn(state, {guest_ip, guest_port, remote_ip, remote_port}, mode) do
     Conn.start_link(
       link: wire(state),
       session: state.session,
-      guest_ip: state.guest_ip,
+      guest_ip: guest_ip,
       guest_port: guest_port,
       remote_ip: remote_ip,
       remote_port: remote_port,

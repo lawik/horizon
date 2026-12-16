@@ -302,6 +302,28 @@ defmodule Horizon.Net.LinkTest do
              recv_frame(guest)
   end
 
+  test "a program with an address of its own in the guest's subnet is told apart, and answered there", %{guest: guest} do
+    agent_ip = <<10, 0, 2, 16>>
+    segment = %{src_port: 40_001, dst_port: 80, seq: 5000, ack: 0, flags: [:syn], window: 65_535, options: %{mss: 1460}}
+    :ok = :gen_tcp.send(guest, Packet.tcp_frame(@guest_mac, <<0::48>>, agent_ip, @remote_ip, segment))
+
+    assert {:tcp, %{dst: ^agent_ip}, %{flags: [:syn, :ack], dst_port: 40_001} = syn_ack} =
+             guest |> recv_frame() |> Packet.parse()
+
+    request = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    data = Map.merge(segment, %{seq: 5001, ack: syn_ack.seq + 1, flags: [:ack, :psh], payload: request, options: %{}})
+    :ok = :gen_tcp.send(guest, Packet.tcp_frame(@guest_mac, <<0::48>>, agent_ip, @remote_ip, data))
+
+    assert_receive {:routed, %{guest_ip: ^agent_ip, origin: "agent-16", host: "example.com"} = flow}
+    assert Horizon.who(flow) == "test/agent-16"
+  end
+
+  test "a source address outside the guest's subnet is ignored", %{guest: guest} do
+    segment = %{src_port: 40_002, dst_port: 80, seq: 1, ack: 0, flags: [:syn], window: 65_535}
+    :ok = :gen_tcp.send(guest, Packet.tcp_frame(@guest_mac, <<0::48>>, <<192, 168, 7, 7>>, @remote_ip, segment))
+    assert {:error, :timeout} = :gen_tcp.recv(guest, 0, 300)
+  end
+
   defp udp(src_ip, dst_ip, src_port, dst_port, payload),
     do: Packet.udp_frame(@guest_mac, <<0xFFFFFFFFFFFF::48>>, src_ip, dst_ip, src_port, dst_port, payload)
 

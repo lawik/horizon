@@ -120,6 +120,11 @@ defmodule Horizon.TestHooks do
     end
   end
 
+  # Any address but the guest's own is named after its last byte.
+  @impl true
+  def origin(_session, {10, 0, 2, 15}), do: nil
+  def origin(_session, {_, _, _, last}), do: "agent-#{last}"
+
   @impl true
   def broadcast(topic, message) do
     if pid = state().listener, do: send(pid, {:broadcast, topic, message})

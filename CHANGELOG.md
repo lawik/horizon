@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A guest may send from any address in its subnet, not only its own:
+  connections are told apart by source address, and answered there. The
+  optional `origin/2` hook names what sent from an address (an agent
+  given an address of its own), and that name is in every flow
+  (`:origin`, with `:guest_ip`), log line (`vm/agent`) and activity
+  entry (`details.origin`).
 - `resolve/2`, an optional hook: the data plane's resolver answers a name
   itself with the address the embedding application gives, for names the
   guest is to reach through the data plane that the world does not

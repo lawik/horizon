@@ -66,28 +66,28 @@ defmodule Horizon.Proxy.Http do
   end
 
   defp respond_instead(conn, flow, host, {status, headers, body}) do
-    Logger.info("#{flow.session}: #{conn.method} #{host}#{conn.request_path} answered by policy with #{status}")
+    Logger.info("#{Horizon.who(flow)}: #{conn.method} #{host}#{conn.request_path} answered by policy with #{status}")
 
     Activity.record(
       flow.session,
       :request,
       :deny,
       "#{conn.method} #{host}#{conn.request_path} refused by policy",
-      %{method: conn.method, url: "#{host}#{conn.request_path}", host: host}
+      Horizon.tag(%{method: conn.method, url: "#{host}#{conn.request_path}", host: host}, flow)
     )
 
     conn |> merge_resp_headers(headers) |> send_resp(status, body)
   end
 
   defp refuse_private(conn, flow, host) do
-    Logger.warning("#{flow.session}: refused #{conn.method} to #{host}, a private address")
+    Logger.warning("#{Horizon.who(flow)}: refused #{conn.method} to #{host}, a private address")
 
     Activity.record(
       flow.session,
       :request,
       403,
       "#{conn.method} #{host}#{conn.request_path} refused: private address",
-      %{method: conn.method, url: "#{host}#{conn.request_path}", host: host}
+      Horizon.tag(%{method: conn.method, url: "#{host}#{conn.request_path}", host: host}, flow)
     )
 
     send_resp(conn, 403, "#{Horizon.label()}: #{host} is on a private network\n")
@@ -136,13 +136,17 @@ defmodule Horizon.Proxy.Http do
 
     case result do
       {:ok, {:sent, status}} ->
-        Logger.info("#{flow.session}: #{conn.method} #{url} -> #{status}")
+        Logger.info("#{Horizon.who(flow)}: #{conn.method} #{url} -> #{status}")
 
-        Activity.record(flow.session, :request, status, "#{conn.method} #{scheme}://#{host}#{conn.request_path}", %{
-          method: conn.method,
-          url: "#{scheme}://#{host}#{conn.request_path}",
-          host: host
-        })
+        details = %{method: conn.method, url: "#{scheme}://#{host}#{conn.request_path}", host: host}
+
+        Activity.record(
+          flow.session,
+          :request,
+          status,
+          "#{conn.method} #{scheme}://#{host}#{conn.request_path}",
+          Horizon.tag(details, flow)
+        )
 
         conn
 
@@ -150,14 +154,14 @@ defmodule Horizon.Proxy.Http do
         send_resp(conn, 502, "#{Horizon.label()}: upstream sent no response\n")
 
       {:error, error, {:pending, _status}} ->
-        Logger.warning("#{flow.session}: #{conn.method} #{url} failed: #{Exception.message(error)}")
+        Logger.warning("#{Horizon.who(flow)}: #{conn.method} #{url} failed: #{Exception.message(error)}")
 
         Activity.record(
           flow.session,
           :request,
           502,
           "#{conn.method} #{scheme}://#{host}#{conn.request_path} failed",
-          %{method: conn.method, url: "#{scheme}://#{host}#{conn.request_path}", host: host}
+          Horizon.tag(%{method: conn.method, url: "#{scheme}://#{host}#{conn.request_path}", host: host}, flow)
         )
 
         send_resp(conn, 502, "#{Horizon.label()}: #{Exception.message(error)}\n")

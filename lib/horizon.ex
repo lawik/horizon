@@ -52,6 +52,28 @@ defmodule Horizon do
   @spec label() :: String.t()
   def label(), do: Application.get_env(:horizon, :label, "horizon")
 
+  @doc """
+  What sent a connection from `guest_ip`, as the embedding application
+  names it (`c:Horizon.Hooks.origin/2`): within one guest, which of its
+  programs, for guests that give each a source address of its own. Nil
+  when the application does not say.
+  """
+  @spec origin(term(), :inet.ip4_address()) :: String.t() | nil
+  def origin(session, guest_ip) do
+    hooks = hooks()
+    if function_exported?(hooks, :origin, 2), do: hooks.origin(session, guest_ip)
+  end
+
+  @doc "How a flow is named in logs: its session, and its origin when known (`vm/agent`)."
+  @spec who(map()) :: String.t()
+  def who(%{origin: origin, session: session}) when is_binary(origin), do: "#{session}/#{origin}"
+  def who(%{session: session}), do: to_string(session)
+
+  @doc "`details` for an activity entry about `flow`, with the flow's origin when known."
+  @spec tag(map(), map()) :: map()
+  def tag(details, %{origin: origin}) when is_binary(origin), do: Map.put(details, :origin, origin)
+  def tag(details, _flow), do: details
+
   @impl true
   def init(opts) do
     Dns.init()
