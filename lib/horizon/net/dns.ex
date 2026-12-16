@@ -68,12 +68,45 @@ defmodule Horizon.Net.Dns do
         type == :aaaa ->
           {:ok, synthesize(message, 0)}
 
+        address = local_address(session, name) ->
+          {:ok, answer_with(session, name, message, address)}
+
         true ->
           relay(session, name, query)
       end
     else
       _undecodable -> :error
     end
+  end
+
+  # A name the embedding application answers itself
+  # (`c:Horizon.Hooks.resolve/2`), say a forge reached only through the
+  # host, which the guest is to reach through the data plane.
+  defp local_address(session, name) do
+    hooks = Horizon.hooks()
+
+    if function_exported?(hooks, :resolve, 2) do
+      case hooks.resolve(session, name) do
+        {:ok, {_, _, _, _} = address} -> address
+        :default -> nil
+      end
+    end
+  end
+
+  defp answer_with(session, name, message, {a, b, c, d} = address) do
+    header = :inet_dns.make_header(:inet_dns.msg(message, :header), qr: true, ra: true, aa: true, rcode: 0)
+    [question | _] = :inet_dns.msg(message, :qdlist)
+
+    answers =
+      if :inet_dns.dns_query(question, :type) == :a,
+        do: [:inet_dns.make_rr(domain: String.to_charlist(name), type: :a, class: :in, ttl: 60, data: address)],
+        else: []
+
+    remember_name(session, name, <<a, b, c, d>>)
+
+    [header: header, qdlist: :inet_dns.msg(message, :qdlist), anlist: answers, nslist: [], arlist: []]
+    |> :inet_dns.make_msg()
+    |> :inet_dns.encode()
   end
 
   defp synthesize(message, rcode) do
@@ -116,14 +149,17 @@ defmodule Horizon.Net.Dns do
   @spec remember_reply(String.t() | nil, String.t(), binary()) :: :ok
   def remember_reply(session, name, reply), do: remember(session, name, reply)
 
+  defp remember_name(session, name, ip) do
+    names = [name | List.delete(names_for(session, ip), name)] |> Enum.take(@names_kept)
+    :ets.insert(@table, {{session, ip}, names})
+  end
+
   defp remember(session, name, reply) do
     with {:ok, message} <- :inet_dns.decode(reply) do
       for record <- :inet_dns.msg(message, :anlist),
           :inet_dns.rr(record, :type) == :a,
           {a, b, c, d} <- [:inet_dns.rr(record, :data)] do
-        key = {session, <<a, b, c, d>>}
-        names = [name | List.delete(names_for(session, <<a, b, c, d>>), name)] |> Enum.take(@names_kept)
-        :ets.insert(@table, {key, names})
+        remember_name(session, name, <<a, b, c, d>>)
       end
     end
 

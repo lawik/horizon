@@ -18,6 +18,7 @@ defmodule Horizon.TestHooks do
     git: nil,
     requests: nil,
     signer: nil,
+    names: %{},
     listener: nil
   }
 
@@ -45,6 +46,9 @@ defmodule Horizon.TestHooks do
 
   @doc "Answers sign_request/4 with `fun`, given (session, method, url, headers)."
   def put_signer(fun), do: update(:signer, fun)
+
+  @doc "Names resolve/2 answers itself, as `%{name => address}`."
+  def put_names(names), do: update(:names, names)
 
   @doc "Sends every broadcast to `pid` as `{:broadcast, topic, message}`."
   def listen(pid), do: update(:listener, pid)
@@ -105,6 +109,14 @@ defmodule Horizon.TestHooks do
     case state().signer do
       nil -> headers
       fun -> fun.(session, method, url, headers)
+    end
+  end
+
+  @impl true
+  def resolve(_session, name) do
+    case state().names do
+      %{^name => address} -> {:ok, address}
+      _ -> :default
     end
   end
 

@@ -96,7 +96,16 @@ defmodule Horizon.Hooks do
   """
   @callback sign_request(session(), method :: String.t(), url :: String.t(), headers()) :: headers()
 
-  @optional_callbacks git_authorize: 4, check_request: 4, sign_request: 4
+  @doc """
+  Answers a guest's lookup of `name` with `address` instead of relaying it,
+  or `:default` to relay it as usual. For names the guest is to reach
+  through the data plane though the world does not resolve them, such as
+  a forge the host reaches over a private network. The name is remembered
+  for the address like any resolved name. Optional.
+  """
+  @callback resolve(session(), name :: String.t()) :: {:ok, :inet.ip4_address()} | :default
+
+  @optional_callbacks git_authorize: 4, check_request: 4, sign_request: 4, resolve: 2
 
   @doc """
   Announces an event, for UIs to follow without polling:

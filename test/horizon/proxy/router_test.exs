@@ -87,4 +87,17 @@ defmodule Horizon.Proxy.RouterTest do
     reply = :inet_dns.encode(:inet_dns.make_msg(header: header, qdlist: [question], anlist: [answer]))
     :ok = Horizon.Net.Dns.remember_reply(session, name, reply)
   end
+
+  test "a name the policy answers itself resolves to its address and is remembered for it" do
+    TestHooks.put_names(%{"gitlab.internal" => {198, 18, 0, 10}})
+    on_exit(fn -> Horizon.Net.Dns.forget("vm") end)
+    question = :inet_dns.make_dns_query(domain: ~c"gitlab.internal", type: :a, class: :in)
+    query = :inet_dns.encode(:inet_dns.make_msg(header: :inet_dns.make_header(id: 7, rd: true), qdlist: [question]))
+
+    assert {:ok, reply} = Horizon.Net.Dns.answer("vm", query)
+    {:ok, message} = :inet_dns.decode(reply)
+    assert [record] = :inet_dns.msg(message, :anlist)
+    assert :inet_dns.rr(record, :data) == {198, 18, 0, 10}
+    assert Horizon.Net.Dns.names_for("vm", <<198, 18, 0, 10>>) == ["gitlab.internal"]
+  end
 end

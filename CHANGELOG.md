@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `resolve/2`, an optional hook: the data plane's resolver answers a name
+  itself with the address the embedding application gives, for names the
+  guest is to reach through the data plane that the world does not
+  resolve (a forge on a private network the host reaches).
 - Fix: deciding on the SYN went by the last name the guest resolved to
   an address, so when several names share one (a CDN, a provider's
   services) a connection to an intercepted name could be passed through
