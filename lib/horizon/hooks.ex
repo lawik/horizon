@@ -112,7 +112,18 @@ defmodule Horizon.Hooks do
   """
   @callback origin(session(), guest_ip :: :inet.ip4_address()) :: String.t() | nil
 
-  @optional_callbacks git_authorize: 4, check_request: 4, sign_request: 4, resolve: 2, origin: 2
+  @doc """
+  Whether an allowed request's body is to be changed before it is
+  relayed: nil to stream it through as it is (the usual case), or a
+  function given the whole body that returns the body to send instead.
+  The body is then read in full first, and `content-length` set to fit.
+  `path` includes the query string. Bodies with a `content-encoding` are
+  never offered. Optional.
+  """
+  @callback rewrite_body(session(), method :: String.t(), host :: String.t(), path :: String.t()) ::
+              (binary() -> iodata()) | nil
+
+  @optional_callbacks git_authorize: 4, check_request: 4, sign_request: 4, resolve: 2, origin: 2, rewrite_body: 4
 
   @doc """
   Announces an event, for UIs to follow without polling:

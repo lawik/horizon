@@ -7,7 +7,9 @@ defmodule Horizon.Proxy.Http do
   looks up which guest connection it came from, lets the policy change
   it, and replays it to the real host over a fresh, properly verified
   TLS connection. Bodies are streamed in both directions, so server-sent
-  events and large transfers pass through as they happen. With capture
+  events and large transfers pass through as they happen, except a
+  request body the policy rewrites (`c:Horizon.Hooks.rewrite_body/4`),
+  which is read in full first. With capture
   on, a copy of each exchange is kept by `Horizon.Proxy.Capture`.
 
   Not handled yet: WebSocket upgrades and anything else that takes over
@@ -113,11 +115,13 @@ defmodule Horizon.Proxy.Http do
   defp relay(conn, flow, host) do
     scheme = if flow.kind == :tls, do: "https", else: "http"
     {url, shown_url} = urls(conn, flow, scheme, host)
+    {conn, rewritten} = rewrite(conn, flow, host)
 
     headers =
       conn.req_headers
       |> Enum.reject(fn {name, _value} -> name in @hop_by_hop end)
       |> Horizon.hooks().apply_headers(flow.session, host)
+      |> sized(rewritten)
       |> sign(flow.session, conn.method, url)
 
     capture =
@@ -126,7 +130,8 @@ defmodule Horizon.Proxy.Http do
     if capture, do: start_capture()
 
     Process.put(:horizon_conn, conn)
-    request = Finch.build(conn.method, url, headers, request_body(conn))
+    if rewritten, do: tee(:horizon_capture_request, rewritten)
+    request = Finch.build(conn.method, url, headers, rewritten || request_body(conn))
 
     result =
       Finch.stream_while(request, Horizon.Finch, {:pending, nil}, &respond/2, receive_timeout: @receive_timeout)
@@ -170,6 +175,36 @@ defmodule Horizon.Proxy.Http do
         conn
     end
   end
+
+  # A body the policy rewrites is read whole, here, before anything is
+  # sent upstream; any other is streamed (`request_body/1`).
+  defp rewrite(conn, flow, host) do
+    hooks = Horizon.hooks()
+    path = if conn.query_string == "", do: conn.request_path, else: conn.request_path <> "?" <> conn.query_string
+
+    with true <- function_exported?(hooks, :rewrite_body, 4),
+         true <- get_req_header(conn, "content-encoding") in [[], ["identity"]],
+         fun when is_function(fun, 1) <- hooks.rewrite_body(flow.session, conn.method, host, path),
+         {:ok, body, conn} <- read_whole(conn, []) do
+      {conn, IO.iodata_to_binary(fun.(body))}
+    else
+      {:error, _reason, conn} -> {conn, ""}
+      _ -> {conn, nil}
+    end
+  end
+
+  defp read_whole(conn, acc) do
+    case read_body(conn, length: 1_048_576, read_length: 262_144) do
+      {:ok, data, conn} -> {:ok, IO.iodata_to_binary([acc, data]), conn}
+      {:more, data, conn} -> read_whole(conn, [acc, data])
+      {:error, reason} -> {:error, reason, conn}
+    end
+  end
+
+  defp sized(headers, nil), do: headers
+
+  defp sized(headers, body),
+    do: [{"content-length", Integer.to_string(byte_size(body))} | List.keydelete(headers, "content-length", 0)]
 
   # Last say over the headers, with the whole URL to go by: where a
   # request has to be signed with a secret the guest does not hold

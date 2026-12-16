@@ -254,4 +254,36 @@ defmodule Horizon.Proxy.HttpTest do
     assert_received {:signing, "test", "GET", url}
     assert url == "http://localhost:#{port}/bucket/key?list-type=2"
   end
+
+  test "the policy may rewrite a request body, which is sent whole with its new length", %{port: port} do
+    test = self()
+
+    TestHooks.put_rewriter(fn session, method, host, path ->
+      send(test, {:rewriting, session, method, host, path})
+      if path == "/v1/messages?beta=true", do: &String.replace(&1, "MARK", "the rules, longer")
+    end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+    body = String.duplicate("x", 300_000) <> "MARK"
+    head = "POST /v1/messages?beta=true HTTP/1.1\r\nHost: localhost\r\nContent-Length: #{byte_size(body)}\r\n\r\n"
+    response = exchange(socket, :gen_tcp, [head, body])
+
+    assert response =~ "the rules, longer\n"
+    refute response =~ "MARK"
+    assert response =~ "content-length=#{byte_size(body) - 4 + 17}"
+    assert_received {:rewriting, "test", "POST", "localhost", "/v1/messages?beta=true"}
+  end
+
+  test "a body not rewritten, or sent compressed, streams through as it was", %{port: port} do
+    TestHooks.put_rewriter(fn _session, _method, _host, _path -> fn _body -> "replaced" end end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+    head = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\n"
+    response = exchange(socket, :gen_tcp, [head, "MARK"])
+
+    assert response =~ "POST /v1/messages?\nMARK\n"
+    refute response =~ "replaced"
+  end
 end

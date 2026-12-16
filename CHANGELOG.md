@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `rewrite_body/4`, an optional hook: the policy may change an allowed
+  request's body before it is relayed, given the method, host and path.
+  Such a body is read whole and sent with a `content-length` to fit;
+  every other body still streams through, and one with a
+  `content-encoding` is never offered.
 - A guest may send from any address in its subnet, not only its own:
   connections are told apart by source address, and answered there. The
   optional `origin/2` hook names what sent from an address (an agent
