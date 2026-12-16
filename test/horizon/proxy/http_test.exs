@@ -302,4 +302,19 @@ defmodule Horizon.Proxy.HttpTest do
     assert response =~ "x-test-origin=agent-16"
     assert_received {:checked, "/who", "agent-16"}
   end
+
+  test "the policy may answer a request from its body, relaying nothing", %{port: port} do
+    TestHooks.put_answerer(fn _session, "POST", _host, "/oauth/token" ->
+      fn body -> {:respond, 200, [{"content-type", "text/plain"}], "you sent " <> body} end
+    end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+    head = "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\n"
+    response = exchange(socket, :gen_tcp, [head, "refresh=named"])
+
+    assert response =~ "200 OK"
+    assert response =~ "you sent refresh=named"
+    refute response =~ "POST /oauth/token?"
+  end
 end

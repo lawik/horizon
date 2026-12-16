@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `answer_request/4`, optional: the policy may answer a request from its
+  body instead of relaying it, such as a token endpoint answering a
+  refresh with the placeholder that names the same login. Asked after
+  `check_request`, which answers without reading the body.
 - `apply_headers/4` and `check_request/5`, optional: the same hooks given
   the request's origin (what in the guest sent it, from `origin/2`), so a
   policy can add a credential, or allow a request, for one agent or

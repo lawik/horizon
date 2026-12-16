@@ -49,6 +49,7 @@ defmodule Horizon.Proxy.Http do
     cond do
       not reachable?(host, flow.dst_port) -> refuse_private(conn, flow, host)
       response = answered(conn, flow, host) -> respond_instead(conn, flow, host, response)
+      answer = body_answer(conn, flow, host) -> answer_from_body(conn, flow, host, answer)
       true -> relay(conn, flow, host)
     end
   end
@@ -74,6 +75,30 @@ defmodule Horizon.Proxy.Http do
     case answer do
       :allow -> nil
       {:respond, status, headers, body} -> {status, headers, body}
+    end
+  end
+
+  # The policy may answer a request from its body (`c:Horizon.Hooks.answer_request/4`).
+  defp body_answer(conn, flow, host) do
+    hooks = Horizon.hooks()
+    path = if conn.query_string == "", do: conn.request_path, else: conn.request_path <> "?" <> conn.query_string
+
+    if function_exported?(hooks, :answer_request, 4) do
+      case hooks.answer_request(flow.session, conn.method, host, path) do
+        fun when is_function(fun, 1) -> fun
+        nil -> nil
+      end
+    end
+  end
+
+  defp answer_from_body(conn, flow, host, answer) do
+    case read_whole(conn, []) do
+      {:ok, body, conn} ->
+        {:respond, status, headers, response} = answer.(body)
+        respond_instead(conn, flow, host, {status, headers, response})
+
+      {:error, _reason, conn} ->
+        send_resp(conn, 400, "#{Horizon.label()}: could not read the request\n")
     end
   end
 

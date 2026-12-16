@@ -19,6 +19,7 @@ defmodule Horizon.TestHooks do
     requests: nil,
     signer: nil,
     rewriter: nil,
+    answerer: nil,
     names: %{},
     listener: nil
   }
@@ -47,6 +48,9 @@ defmodule Horizon.TestHooks do
 
   @doc "Answers sign_request/4 with `fun`, given (session, method, url, headers)."
   def put_signer(fun), do: update(:signer, fun)
+
+  @doc "Answers answer_request/4 with `fun`, given (session, method, host, path)."
+  def put_answerer(fun), do: update(:answerer, fun)
 
   @doc "Answers rewrite_body/4 with `fun`, given (session, method, host, path)."
   def put_rewriter(fun), do: update(:rewriter, fun)
@@ -136,6 +140,14 @@ defmodule Horizon.TestHooks do
   end
 
   # Any address but the guest's own is named after its last byte.
+  @impl true
+  def answer_request(session, method, host, path) do
+    case state().answerer do
+      nil -> nil
+      fun -> fun.(session, method, host, path)
+    end
+  end
+
   @impl true
   def rewrite_body(session, method, host, path) do
     case state().rewriter do

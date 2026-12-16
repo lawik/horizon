@@ -144,7 +144,19 @@ defmodule Horizon.Hooks do
   @callback rewrite_body(session(), method :: String.t(), host :: String.t(), path :: String.t()) ::
               (binary() -> iodata()) | nil
 
+  @doc """
+  Answers an allowed request from what it sends, instead of relaying it:
+  nil to go on as usual, or a function given the whole request body that
+  returns the answer. For answers that depend on the body, such as an
+  OAuth token endpoint answering a refresh with the placeholder that
+  names the same login. Asked after `check_request`, which answers
+  without reading the body. `path` includes the query string. Optional.
+  """
+  @callback answer_request(session(), method :: String.t(), host :: String.t(), path :: String.t()) ::
+              (binary() -> {:respond, 100..599, headers(), iodata()}) | nil
+
   @optional_callbacks git_authorize: 4,
+                      answer_request: 4,
                       check_request: 4,
                       check_request: 5,
                       apply_headers: 4,
