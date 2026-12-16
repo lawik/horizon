@@ -12,8 +12,9 @@ defmodule Horizon.Net.Link do
   The link answers ARP for every address, so the guest sends everything
   to us whatever it thinks it is talking to. TCP connections each get a
   `Horizon.Net.Conn`, DNS queries go to `Horizon.Net.Dns`, DHCP to
-  `Horizon.Net.Dhcp`, NTP to `Horizon.Net.Sntp`, pings are answered
-  locally, and anything else is dropped. That includes QUIC on purpose,
+  `Horizon.Net.Dhcp`, NTP to `Horizon.Net.Sntp`, pings to the gateway are
+  answered (ICMP is not relayed, so pings to anything else go unanswered),
+  and anything else is dropped. That includes QUIC on purpose,
   since clients fall back to TCP, which can be inspected.
 
   ## Options
@@ -235,7 +236,11 @@ defmodule Horizon.Net.Link do
       {:udp, ip, %{dst_port: 123} = udp} ->
         handle_ntp(state, ip, udp)
 
-      {:icmp_echo, ip, echo} ->
+      # Only the gateway answers pings. ICMP is not relayed, and answering
+      # for every address would tell the guest all of them are a
+      # millisecond away: tailscale, finding UDP blocked, measures its
+      # relays by ping and would pick one at random.
+      {:icmp_echo, %{dst: dst} = ip, echo} when dst == state.gateway_ip ->
         reply(state, Packet.icmp_echo_reply_frame(@gateway_mac, state.guest_mac, ip.dst, ip.src, echo))
 
       _other ->

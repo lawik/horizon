@@ -281,6 +281,27 @@ defmodule Horizon.Net.LinkTest do
     <<22, 3, 1, byte_size(handshake)::16, handshake::binary>>
   end
 
+  test "answers pings to the gateway only; others go unanswered rather than faked", %{guest: guest} do
+    ping = fn dst ->
+      echo = <<0x1234::16, 1::16, "ping">>
+      body = <<8, 0, Packet.checksum(<<8, 0, 0::16, echo::binary>>)::16, echo::binary>>
+      total = 20 + byte_size(body)
+      front = <<0x45, 0, total::16, 0::16, 0b010::3, 0::13, 64, 1>>
+      sum = Packet.checksum(<<front::binary, 0::16, @guest_ip::binary, dst::binary>>)
+
+      <<0xFFFFFFFFFFFF::48, @guest_mac::binary, 0x0800::16, front::binary, sum::16, @guest_ip::binary, dst::binary,
+        body::binary>>
+    end
+
+    :ok = :gen_tcp.send(guest, ping.(@remote_ip))
+    assert {:error, :timeout} = :gen_tcp.recv(guest, 0, 300)
+
+    :ok = :gen_tcp.send(guest, ping.(@gateway_ip))
+    # An echo reply: IPv4 protocol 1, ICMP type 0, from the gateway.
+    assert <<_eth::binary-14, _::binary-9, 1, _::binary-2, @gateway_ip::binary, @guest_ip::binary, 0, 0, _::binary>> =
+             recv_frame(guest)
+  end
+
   defp udp(src_ip, dst_ip, src_port, dst_port, payload),
     do: Packet.udp_frame(@guest_mac, <<0xFFFFFFFFFFFF::48>>, src_ip, dst_ip, src_port, dst_port, payload)
 

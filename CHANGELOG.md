@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Pings are answered for the gateway only. The link answered every ping
+  itself, for any address, in a millisecond; tailscale in a guest, with
+  UDP blocked, measured its relays by ping and picked one at random.
+  ICMP is not relayed, so pings to other addresses now go unanswered.
 - `sign_request/4`, an optional hook with the last say over an allowed
   request's headers and its whole URL, for credentials that sign requests
   (AWS Signature Version 4) instead of travelling in a header.
