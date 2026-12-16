@@ -105,6 +105,12 @@ defmodule Horizon.Proxy.Router do
         _other -> :deny
       end
 
+    # Its name is now known to resolve here even if the guest's lookup was
+    # answered before this process knew of it (a cached answer across a
+    # restart): without it, every retry would be connected first again,
+    # and ended again, for good.
+    if action == :deny and is_binary(flow.host), do: Dns.remember_name(flow.session, flow.host, flow.dst_ip)
+
     record(flow, action)
     if action == :deny, do: :reject, else: :ok
   end

@@ -77,6 +77,12 @@ defmodule Horizon.Proxy.RouterTest do
     {:connect, _address, _port, observer} = Router.preroute(syn(<<203, 0, 113, 10>>, 443))
     assert observer.(%{syn(<<203, 0, 113, 10>>, 443) | kind: :tls, host: "api.example.com"}) == :reject
     assert observer.(%{syn(<<203, 0, 113, 10>>, 443) | kind: :tls, host: "other.example.com"}) == :ok
+    on_exit(fn -> Horizon.Net.Dns.forget("vm") end)
+
+    # The guest's lookup was answered before the data plane knew of it (it
+    # cached the answer across a restart): its retry is not connected first
+    # and ended again, but decided on its first bytes.
+    assert Router.preroute(syn(<<203, 0, 113, 10>>, 443)) == :sniff
   end
 
   # What the resolver remembers from an answer for `name` resolving to `ip`.

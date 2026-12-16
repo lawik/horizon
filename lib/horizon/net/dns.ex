@@ -149,7 +149,14 @@ defmodule Horizon.Net.Dns do
   @spec remember_reply(String.t() | nil, String.t(), binary()) :: :ok
   def remember_reply(session, name, reply), do: remember(session, name, reply)
 
-  defp remember_name(session, name, ip) do
+  @doc """
+  Remembers that `session` reached `name` at `ip` (4 bytes), as if it had
+  resolved it here: for a name learned from the connection itself, such
+  as its TLS server name, when the lookup was answered before this
+  process knew of it (the guest cached it across a restart).
+  """
+  @spec remember_name(term(), String.t(), binary()) :: true
+  def remember_name(session, name, ip) do
     names = [name | List.delete(names_for(session, ip), name)] |> Enum.take(@names_kept)
     :ets.insert(@table, {{session, ip}, names})
   end
