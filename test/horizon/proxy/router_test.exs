@@ -57,4 +57,34 @@ defmodule Horizon.Proxy.RouterTest do
     assert port == Horizon.Git.Ssh.port()
     assert {:connect, {140, 82, 121, 4}, 443, nil} = Router.route(%{ssh | kind: :unknown, dst_port: 443})
   end
+
+  test "an address serving a name with a policy of its own is never connected first, whichever name was resolved last" do
+    TestHooks.put_defaults(%{tls: :passthrough, http: :passthrough})
+    TestHooks.put_rules([{"api.example.com", :mitm}])
+    ip = <<203, 0, 113, 9>>
+
+    # The guest resolved the intercepted name, then another on the same address.
+    for name <- ["api.example.com", "www.example.com"], do: remember("vm", name, ip)
+    assert Horizon.Net.Dns.names_for("vm", ip) == ["www.example.com", "api.example.com"]
+
+    assert Router.preroute(syn(ip, 443)) == :sniff
+    on_exit(fn -> Horizon.Net.Dns.forget("vm") end)
+  end
+
+  test "a connection passed through that turns out to be for an intercepted name is ended, not let through" do
+    TestHooks.put_defaults(%{tls: :passthrough, http: :passthrough})
+    TestHooks.put_rules([{"api.example.com", :mitm}])
+    {:connect, _address, _port, observer} = Router.preroute(syn(<<203, 0, 113, 10>>, 443))
+    assert observer.(%{syn(<<203, 0, 113, 10>>, 443) | kind: :tls, host: "api.example.com"}) == :reject
+    assert observer.(%{syn(<<203, 0, 113, 10>>, 443) | kind: :tls, host: "other.example.com"}) == :ok
+  end
+
+  # What the resolver remembers from an answer for `name` resolving to `ip`.
+  defp remember(session, name, <<a, b, c, d>>) do
+    question = :inet_dns.make_dns_query(domain: String.to_charlist(name), type: :a, class: :in)
+    answer = :inet_dns.make_rr(domain: String.to_charlist(name), type: :a, class: :in, ttl: 60, data: {a, b, c, d})
+    header = :inet_dns.make_header(id: 1, qr: true, opcode: :query, rcode: 0)
+    reply = :inet_dns.encode(:inet_dns.make_msg(header: header, qdlist: [question], anlist: [answer]))
+    :ok = Horizon.Net.Dns.remember_reply(session, name, reply)
+  end
 end

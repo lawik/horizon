@@ -13,6 +13,7 @@ defmodule Horizon.Net.Dns do
 
   @table __MODULE__
   @timeout 3_000
+  @names_kept 16
 
   @doc "Creates the table of names handed out. Called once at boot."
   @spec init() :: :ok
@@ -24,9 +25,23 @@ defmodule Horizon.Net.Dns do
   @doc "The name `session` last resolved to `ip`, if any."
   @spec name_for(String.t() | nil, <<_::32>>) :: String.t() | nil
   def name_for(session, ip) do
-    case :ets.lookup(@table, {session, ip}) do
-      [{_key, name}] -> name
+    case names_for(session, ip) do
+      [name | _] -> name
       [] -> nil
+    end
+  end
+
+  @doc """
+  Every name `session` has recently resolved to `ip`, latest first. Many
+  names share an address (CDNs, a provider's own services), so which one
+  a connection to it is for is only known from the connection itself.
+  """
+  @spec names_for(String.t() | nil, <<_::32>>) :: [String.t()]
+  def names_for(session, ip) do
+    case :ets.lookup(@table, {session, ip}) do
+      [{_key, names}] when is_list(names) -> names
+      [{_key, name}] when is_binary(name) -> [name]
+      [] -> []
     end
   end
 
@@ -97,12 +112,18 @@ defmodule Horizon.Net.Dns do
     end
   end
 
+  @doc false
+  @spec remember_reply(String.t() | nil, String.t(), binary()) :: :ok
+  def remember_reply(session, name, reply), do: remember(session, name, reply)
+
   defp remember(session, name, reply) do
     with {:ok, message} <- :inet_dns.decode(reply) do
       for record <- :inet_dns.msg(message, :anlist),
           :inet_dns.rr(record, :type) == :a,
           {a, b, c, d} <- [:inet_dns.rr(record, :data)] do
-        :ets.insert(@table, {{session, <<a, b, c, d>>}, name})
+        key = {session, <<a, b, c, d>>}
+        names = [name | List.delete(names_for(session, <<a, b, c, d>>), name)] |> Enum.take(@names_kept)
+        :ets.insert(@table, {key, names})
       end
     end
 

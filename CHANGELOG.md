@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fix: deciding on the SYN went by the last name the guest resolved to
+  an address, so when several names share one (a CDN, a provider's
+  services) a connection to an intercepted name could be passed through
+  unexamined, its policy (header injection, path rules, refusals) never
+  applied. The resolver now remembers every name recently resolved to an
+  address, a connection is only connected first when none of them would
+  be treated otherwise, and one passed through that turns out to name a
+  host the policy would intercept is ended rather than let through.
 - Pings are answered for the gateway only. The link answered every ping
   itself, for any address, in a millisecond; tailscale in a guest, with
   UDP blocked, measured its relays by ping and picked one at random.

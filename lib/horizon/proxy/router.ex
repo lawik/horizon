@@ -62,8 +62,21 @@ defmodule Horizon.Proxy.Router do
   """
   @spec preroute(map()) :: Horizon.Net.Conn.preroute()
   def preroute(flow) do
-    flow = %{flow | host: Dns.name_for(flow.session, flow.dst_ip)}
-    actions = for kind <- [:tls, :http, :ssh, :unknown], uniq: true, do: decide(%{flow | kind: kind})
+    # Every name the address may be serving, not just the last resolved:
+    # connecting first is only safe if none of them would be treated
+    # differently from a plain passthrough.
+    names =
+      case Dns.names_for(flow.session, flow.dst_ip) do
+        [] -> [nil]
+        names -> names
+      end
+
+    flow = %{flow | host: hd(names)}
+
+    actions =
+      for host <- names, kind <- [:tls, :http, :ssh, :unknown], uniq: true do
+        decide(%{flow | host: host, kind: kind})
+      end
 
     case actions do
       [:passthrough] ->
@@ -78,15 +91,18 @@ defmodule Horizon.Proxy.Router do
     end
   end
 
-  # The name the connection gave for itself wins over the DNS one, and
-  # can still be refused.
+  # The name the connection gave for itself wins over the DNS one. A
+  # connection already passed through that turns out to be for a name the
+  # policy denies, or wants intercepted or sent to the git door, is ended:
+  # it must never get through unexamined. Its client's retry is decided
+  # on its first bytes, now that the name is known to resolve here.
   defp observe(flow, resolved) do
     flow = %{flow | host: flow.host || resolved}
 
     action =
       case decide(flow) do
-        :deny -> :deny
-        _connected -> :passthrough
+        :passthrough -> :passthrough
+        _other -> :deny
       end
 
     record(flow, action)
