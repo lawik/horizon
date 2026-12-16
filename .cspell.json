@@ -23,5 +23,29 @@
     "priv",
     "test"
   ],
-  "words": []
+  "words": [
+    "acked",
+    "bnot",
+    "bodyless",
+    "chaddr",
+    "ciaddr",
+    "getaddr",
+    "giaddr",
+    "LOCL",
+    "myapp",
+    "netdev",
+    "nodelay",
+    "preroute",
+    "QUIC",
+    "rcode",
+    "siaddr",
+    "sname",
+    "sndbuf",
+    "Sntp",
+    "SNTP",
+    "virtio",
+    "wscale",
+    "xid",
+    "yiaddr"
+  ]
 }

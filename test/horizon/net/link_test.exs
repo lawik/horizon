@@ -148,6 +148,139 @@ defmodule Horizon.Net.LinkTest do
     assert_in_delta seconds - 2_208_988_800, System.os_time(:second), 2
   end
 
+  describe "deciding on the SYN (preroute)" do
+    setup %{guest: guest, link: link} do
+      # The default link has no preroute; these tests get one of their own.
+      :gen_tcp.close(guest)
+      stop_supervised!(Link)
+      _ = link
+      :ok
+    end
+
+    defp prerouted_link(preroute) do
+      path = Path.join(System.tmp_dir!(), "gnd-pre-#{System.unique_integer([:positive])}.sock")
+      test = self()
+
+      router = fn flow ->
+        send(test, {:routed, flow})
+        :reject
+      end
+
+      link =
+        start_supervised!(
+          {Link,
+           socket_path: path,
+           session: "test",
+           guest_ip: @guest_ip,
+           gateway_ip: @gateway_ip,
+           guest_mac: @guest_mac,
+           router: router,
+           preroute: preroute},
+          id: :prerouted
+        )
+
+      {:ok, guest} = :gen_tcp.connect({:local, path}, 0, [:binary, packet: 4, active: false])
+      wait_until(fn -> Link.up?(link) end)
+      guest
+    end
+
+    test "connects upstream before answering the SYN, then relays, and records the TLS name" do
+      {:ok, upstream} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(upstream)
+      test = self()
+
+      guest =
+        prerouted_link(fn flow ->
+          send(test, {:prerouted, flow})
+
+          {:connect, {127, 0, 0, 1}, port,
+           fn observed ->
+             send(test, {:observed, observed})
+             :ok
+           end}
+        end)
+
+      send_tcp(guest, 443, %{seq: 100, ack: 0, flags: [:syn], options: %{mss: 1460}})
+      assert_receive {:prerouted, %{dst_port: 443, kind: :unknown}}
+      {:ok, accepted} = :gen_tcp.accept(upstream, 1_000)
+
+      syn_ack = recv_tcp(guest)
+      assert syn_ack.flags == [:syn, :ack]
+      assert syn_ack.ack == 101
+
+      hello = client_hello("api.example.com")
+      send_tcp(guest, 443, %{seq: 101, ack: syn_ack.seq + 1, flags: [:ack, :psh], payload: hello})
+      assert {:ok, ^hello} = :gen_tcp.recv(accepted, byte_size(hello), 1_000)
+      assert_receive {:observed, %{kind: :tls, host: "api.example.com"}}
+      refute_received {:routed, _flow}
+
+      :ok = :gen_tcp.send(accepted, "server hello")
+      assert recv_until(guest, &(&1.payload != "")).payload == "server hello"
+    end
+
+    test "a server that refuses is a refusal to the guest, with no handshake first" do
+      {:ok, closed} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(closed)
+      :gen_tcp.close(closed)
+
+      guest = prerouted_link(fn _flow -> {:connect, {127, 0, 0, 1}, port, fn _ -> :ok end} end)
+      send_tcp(guest, 443, %{seq: 100, ack: 0, flags: [:syn]})
+
+      reset = recv_tcp(guest)
+      assert :rst in reset.flags
+      assert reset.ack == 101
+    end
+
+    test "a connection refused on its SYN is reset at once" do
+      guest = prerouted_link(fn _flow -> :reject end)
+      send_tcp(guest, 22, %{seq: 7, ack: 0, flags: [:syn]})
+      reset = recv_tcp(guest)
+      assert :rst in reset.flags
+      assert reset.ack == 8
+    end
+
+    test "a name refused once seen ends the connection already passed through" do
+      {:ok, upstream} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(upstream)
+      guest = prerouted_link(fn _flow -> {:connect, {127, 0, 0, 1}, port, fn _observed -> :reject end} end)
+
+      send_tcp(guest, 443, %{seq: 100, ack: 0, flags: [:syn]})
+      syn_ack = recv_tcp(guest)
+
+      send_tcp(guest, 443, %{seq: 101, ack: syn_ack.seq + 1, flags: [:ack, :psh], payload: client_hello("evil.example")})
+
+      assert :rst in recv_until(guest, &(:rst in &1.flags)).flags
+    end
+
+    test "when the preroute cannot decide, the connection is routed on its first bytes as before" do
+      guest = prerouted_link(fn _flow -> :sniff end)
+      send_tcp(guest, 80, %{seq: 1, ack: 0, flags: [:syn]})
+      syn_ack = recv_tcp(guest)
+      assert syn_ack.flags == [:syn, :ack]
+
+      send_tcp(guest, 80, %{
+        seq: 2,
+        ack: syn_ack.seq + 1,
+        flags: [:ack, :psh],
+        payload: "GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"
+      })
+
+      assert_receive {:routed, %{kind: :http, host: "a.example"}}
+    end
+  end
+
+  # A minimal TLS ClientHello carrying a server name.
+  defp client_hello(name) do
+    sni = <<0::8, byte_size(name)::16, name::binary>>
+    sni_ext = <<0::16, byte_size(sni) + 2::16, byte_size(sni)::16, sni::binary>>
+
+    body =
+      <<3, 3, 0::256, 0, 2::16, 0x13, 0x01, 1, 0, byte_size(sni_ext)::16, sni_ext::binary>>
+
+    handshake = <<1, byte_size(body)::24, body::binary>>
+    <<22, 3, 1, byte_size(handshake)::16, handshake::binary>>
+  end
+
   defp udp(src_ip, dst_ip, src_port, dst_port, payload),
     do: Packet.udp_frame(@guest_mac, <<0xFFFFFFFFFFFF::48>>, src_ip, dst_ip, src_port, dst_port, payload)
 

@@ -28,6 +28,9 @@ defmodule Horizon.TestHooks do
   def put_headers(headers),
     do: update(:headers, for({host, name, value} <- headers, do: {Rules.pattern(host), String.downcase(name), value}))
 
+  @doc "The actions for connections no rule matches, by kind."
+  def put_defaults(defaults), do: update(:defaults, Map.merge(state().defaults, defaults))
+
   def put_setting(key, value), do: update(:settings, Map.put(state().settings, key, value))
   def put_control_plane_port(port), do: update(:control_plane_port, port)
 

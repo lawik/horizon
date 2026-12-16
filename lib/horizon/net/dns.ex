@@ -47,7 +47,7 @@ defmodule Horizon.Net.Dns do
 
       cond do
         Horizon.hooks().decide(session, :dns, name, 53) == :deny ->
-          Horizon.Activity.record(session, :dns, :deny, "lookup of #{name}")
+          Horizon.Activity.record(session, :dns, :deny, "lookup of #{name}", %{host: name})
           {:ok, synthesize(message, 3)}
 
         type == :aaaa ->

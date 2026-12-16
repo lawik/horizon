@@ -10,7 +10,9 @@ defmodule Horizon.Activity do
 
   An entry is a map with `:at`, `:kind` (`:connection`, `:request` or
   `:dns`), `:action` (what was decided, or the response status of a
-  request) and `:summary`, a line of text.
+  request), `:summary`, a line of text, and `:details`, a map of what the
+  summary says in parts (for connections: `:kind`, `:host`, `:ip` and
+  `:port`; for requests: `:method`, `:url`, `:host`; for lookups: `:host`).
   """
 
   use GenServer
@@ -23,23 +25,26 @@ defmodule Horizon.Activity do
           at: DateTime.t(),
           kind: :connection | :request | :dns,
           action: atom() | integer(),
-          summary: String.t()
+          summary: String.t(),
+          details: map()
         }
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @doc "Records that `session` did something. Never blocks the data plane."
-  @spec record(String.t() | nil, :connection | :request | :dns, atom() | integer(), String.t()) :: :ok
-  def record(nil, _kind, _action, _summary), do: :ok
+  @spec record(String.t() | nil, :connection | :request | :dns, atom() | integer(), String.t(), map()) :: :ok
+  def record(session, kind, action, summary, details \\ %{})
+  def record(nil, _kind, _action, _summary, _details), do: :ok
 
-  def record(session, kind, action, summary) do
+  def record(session, kind, action, summary, details) do
     entry = %{
       id: System.unique_integer([:monotonic, :positive]),
       at: DateTime.utc_now(:second),
       kind: kind,
       action: action,
-      summary: summary
+      summary: summary,
+      details: details
     }
 
     GenServer.cast(__MODULE__, {:record, session, entry})

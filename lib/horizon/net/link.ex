@@ -22,6 +22,10 @@ defmodule Horizon.Net.Link do
     * `:guest_mac` (required): the guest NIC's MAC address, 6 bytes
     * `:router` (required): called once per guest TCP connection with
       its flow, see `Horizon.Proxy.Router.route/1`
+    * `:preroute`: called on each guest SYN, to decide a connection
+      before the handshake where that is possible, see
+      `Horizon.Proxy.Router.preroute/1`. Without it every connection is
+      accepted first and routed on its first bytes.
     * `:session`: what the guest is called in policy, activity and
       capture
     * `:guest_ip`, `:gateway_ip`, `:netmask`, `:mtu`: the addressing,
@@ -51,6 +55,7 @@ defmodule Horizon.Net.Link do
           | {:gateway_ip, Packet.ip()}
           | {:guest_mac, Packet.mac()}
           | {:router, (map() -> Conn.route())}
+          | {:preroute, (map() -> Conn.preroute()) | nil}
           | {:netmask, Packet.ip()}
           | {:mtu, pos_integer()}
           | {:lease_seconds, pos_integer()}
@@ -134,6 +139,7 @@ defmodule Horizon.Net.Link do
        netmask: Keyword.get(opts, :netmask, Horizon.Net.netmask()),
        guest_mac: Keyword.fetch!(opts, :guest_mac),
        router: Keyword.fetch!(opts, :router),
+       preroute: Keyword.get(opts, :preroute),
        mtu: Keyword.get(opts, :mtu, Horizon.Net.mtu()),
        lease_seconds: Keyword.get(opts, :lease_seconds, 86_400),
        conns: %{},
@@ -276,6 +282,7 @@ defmodule Horizon.Net.Link do
       guest_port: guest_port,
       remote_ip: remote_ip,
       remote_port: remote_port,
+      preroute: state.preroute,
       mode: mode
     )
   end

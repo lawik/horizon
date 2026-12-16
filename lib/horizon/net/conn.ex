@@ -15,6 +15,14 @@ defmodule Horizon.Net.Conn do
   The same process serves connections opened from the host towards the
   guest (`mode: :connect`), which is how SSH gets in.
 
+  When the link has a `preroute` function, a connection can be decided
+  before the handshake, from what the guest resolved the address as.
+  Passed through, it is connected upstream first and only then accepted,
+  so the guest sees the real server's latency and a real refusal; refused,
+  the guest's SYN is reset. The first bytes are still classified, after
+  the fact, for the record and for a late refusal (see
+  `Horizon.Proxy.Router.preroute/1`).
+
   The link to the guest is a local socket: it does not lose, reorder or
   corrupt frames. So there is no congestion control and no out-of-order
   reassembly, only flow control in both directions and a coarse
@@ -43,6 +51,17 @@ defmodule Horizon.Net.Conn do
           {:connect, :inet.socket_address() | charlist(), :inet.port_number(), (port() -> any()) | nil}
           | :reject
 
+  @typedoc """
+  What a link's `preroute` answers for a connection the guest is opening:
+  decide on its first bytes (`:sniff`), refuse it now, or connect it as it
+  is, with a function that is shown the connection once classified and
+  may still refuse it.
+  """
+  @type preroute ::
+          :sniff
+          | :reject
+          | {:connect, :inet.socket_address(), :inet.port_number(), (map() -> :ok | :reject)}
+
   # How much guest data may sit here waiting for the host socket.
   @receive_buffer 1_048_576
   # Stop reading the host socket while this much is queued for the guest.
@@ -62,6 +81,8 @@ defmodule Horizon.Net.Conn do
     :guest_port,
     :remote_ip,
     :remote_port,
+    # The router; for a connection passed through before its first bytes,
+    # `{:observe, fun}`, shown them once classified (see accept_syn/2).
     :router,
     :session,
     :state,
@@ -78,6 +99,7 @@ defmodule Horizon.Net.Conn do
     rcv_shift: 0,
     mss: 536,
     out: <<>>,
+    # The first bytes, while sniffing or observing.
     sniffed: <<>>,
     pending_writes: 0,
     host_eof?: false,
@@ -94,7 +116,8 @@ defmodule Horizon.Net.Conn do
   Starts a connection process.
 
   Options: `:link`, `:session`, `:guest_ip`, `:guest_port`, `:remote_ip`,
-  `:remote_port`, and `:mode`, either `{:accept, syn, router}` for a
+  `:remote_port`, `:preroute` (optional, see the moduledoc), and `:mode`,
+  either `{:accept, syn, router}` for a
   connection the guest opened with the segment `syn`, or `:connect` for
   one opened from the host, whose socket follows in a `{:host_socket,
   socket}` message once this process owns it.
@@ -126,11 +149,30 @@ defmodule Horizon.Net.Conn do
     case Keyword.fetch!(opts, :mode) do
       {:accept, syn, router} ->
         state = %{state | router: router, state: :syn_received, rcv_next: seq_add(syn.seq, 1)}
-        state = state |> learn_options(syn) |> send_syn()
-        {:ok, state}
+        {:ok, state |> learn_options(syn) |> accept_syn(Keyword.get(opts, :preroute))}
 
       :connect ->
         {:ok, %{state | state: :awaiting_socket, phase: :bridged}}
+    end
+  end
+
+  # Without a preroute, or when it cannot decide yet, the handshake is
+  # completed here and the connection routed on its first bytes.
+  defp accept_syn(state, nil), do: send_syn(state)
+
+  defp accept_syn(state, preroute) do
+    case preroute.(flow(state, :unknown, %{})) do
+      :sniff ->
+        send_syn(state)
+
+      :reject ->
+        send(self(), :refuse)
+        %{state | phase: :rejected}
+
+      {:connect, address, port, observer} ->
+        parent = self()
+        spawn_link(fn -> send(parent, {:connected, connect(address, port, nil, parent)}) end)
+        %{state | phase: :connecting_first, router: {:observe, observer}}
     end
   end
 
@@ -184,6 +226,30 @@ defmodule Horizon.Net.Conn do
   def handle_info(:sniff_timeout, %{phase: :sniffing} = state), do: {:noreply, route(state, :unknown)}
   def handle_info(:sniff_timeout, state), do: {:noreply, state}
 
+  # Connected upstream before the guest's SYN was answered: answer it now.
+  def handle_info({:connected, {:ok, socket}}, %{phase: :connecting_first} = state) do
+    {:noreply, send_syn(%{state | host: socket, phase: :awaiting_ack})}
+  end
+
+  # The server refused or could not be reached: so the guest is told, as
+  # it would be by the server itself.
+  def handle_info({:connected, {:error, reason}}, %{phase: :connecting_first} = state) do
+    Logger.debug("upstream connect failed for #{describe(state)}: #{inspect(reason)}")
+    observe(state, flow(state, :unknown, %{}))
+    {:stop, :normal, tap(%{state | router: nil}, &send_reset/1)}
+  end
+
+  def handle_info(:refuse, %{phase: :rejected} = state) do
+    send_reset(state)
+    {:stop, :normal, state}
+  end
+
+  def handle_info(:observe_timeout, %{router: {:observe, _observer}} = state),
+    do: {:noreply, finish_observing(state, :unknown)}
+
+  def handle_info(:observe_timeout, state), do: {:noreply, state}
+  def handle_info(:observed_reject, state), do: abort(state)
+
   def handle_info({:connected, {:ok, socket}}, %{phase: :connecting} = state) do
     state = start_bridge(%{state | host: socket})
     sniffed = state.sniffed
@@ -223,11 +289,38 @@ defmodule Horizon.Net.Conn do
 
   @impl true
   def terminate(_reason, state) do
+    # A connection that ended before it said anything is still recorded.
+    observe(state, flow(state, :unknown, %{}))
     if state.host, do: :gen_tcp.close(state.host)
     :ok
   end
 
   ## Handshake
+
+  # Waiting on the upstream connect: the guest's retransmitted SYNs wait too.
+  defp handle_segment(%{state: :syn_received, phase: phase} = state, _tcp)
+       when phase in [:connecting_first, :rejected],
+       do: state
+
+  defp handle_segment(%{state: :syn_received, phase: :awaiting_ack} = state, tcp) do
+    cond do
+      :syn in tcp.flags ->
+        send_syn(state)
+
+      :ack in tcp.flags and tcp.ack == state.snd_next ->
+        Process.send_after(self(), :observe_timeout, @sniff_timeout)
+
+        state
+        |> cancel_rto()
+        |> Map.merge(%{state: :established, snd_una: tcp.ack})
+        |> update_window(tcp)
+        |> start_bridge()
+        |> handle_segment(tcp)
+
+      true ->
+        state
+    end
+  end
 
   defp handle_segment(%{state: :syn_received} = state, tcp) do
     cond do
@@ -357,7 +450,34 @@ defmodule Horizon.Net.Conn do
   end
 
   defp accept(%{phase: :connecting} = state, data), do: %{state | sniffed: state.sniffed <> data}
+  # Passed through before its first bytes were seen: they go straight on,
+  # and a copy is classified for the record.
+  defp accept(%{phase: :bridged, router: {:observe, _observer}} = state, data) do
+    state = deliver(state, data)
+    observed = state.sniffed <> data
+
+    case Sniff.classify(observed) do
+      :more when byte_size(observed) < @sniff_limit -> %{state | sniffed: observed}
+      :more -> finish_observing(state, :unknown)
+      result -> finish_observing(state, result)
+    end
+  end
+
   defp accept(%{phase: :bridged} = state, data), do: deliver(state, data)
+
+  defp finish_observing(state, classification) do
+    {kind, details} =
+      case classification do
+        {kind, details} -> {kind, details}
+        :unknown -> {:unknown, %{}}
+      end
+
+    if observe(state, flow(state, kind, details)) == :reject, do: send(self(), :observed_reject)
+    %{state | router: nil, sniffed: <<>>}
+  end
+
+  defp observe(%{router: {:observe, observer}}, flow), do: observer.(flow)
+  defp observe(_state, _flow), do: :ok
 
   defp deliver(state, data) do
     send(state.writer, {:write, data})
@@ -373,18 +493,7 @@ defmodule Horizon.Net.Conn do
         :unknown -> {:unknown, %{}}
       end
 
-    flow = %{
-      session: state.session,
-      kind: kind,
-      host: details[:host],
-      alpn: details[:alpn] || [],
-      dst_ip: state.remote_ip,
-      dst_port: state.remote_port,
-      guest_port: state.guest_port,
-      conn: self()
-    }
-
-    case state.router.(flow) do
+    case state.router.(flow(state, kind, details)) do
       {:connect, address, port, on_connect} ->
         parent = self()
         spawn_link(fn -> send(parent, {:connected, connect(address, port, on_connect, parent)}) end)
@@ -395,6 +504,19 @@ defmodule Horizon.Net.Conn do
         send(self(), :linger)
         %{state | phase: :rejected}
     end
+  end
+
+  defp flow(state, kind, details) do
+    %{
+      session: state.session,
+      kind: kind,
+      host: details[:host],
+      alpn: details[:alpn] || [],
+      dst_ip: state.remote_ip,
+      dst_port: state.remote_port,
+      guest_port: state.guest_port,
+      conn: self()
+    }
   end
 
   # Runs in a process of its own, so a slow connect does not keep the
@@ -538,9 +660,14 @@ defmodule Horizon.Net.Conn do
   end
 
   defp window_field(state) do
-    space = max(@receive_buffer - state.pending_writes - byte_size(state.sniffed), 0)
+    space = max(@receive_buffer - state.pending_writes - held(state), 0)
     min(space >>> state.rcv_shift, 0xFFFF)
   end
+
+  # Bytes kept back from the host socket. While observing, the first bytes
+  # in `sniffed` are a copy of what was written already.
+  defp held(%{phase: :bridged}), do: 0
+  defp held(state), do: byte_size(state.sniffed)
 
   ## Timers and lifecycle
 

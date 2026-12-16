@@ -53,7 +53,8 @@ defmodule Horizon.Proxy.Http do
         flow.session,
         :request,
         403,
-        "#{conn.method} #{host}#{conn.request_path} refused: private address"
+        "#{conn.method} #{host}#{conn.request_path} refused: private address",
+        %{method: conn.method, url: "#{host}#{conn.request_path}", host: host}
       )
 
       send_resp(conn, 403, "#{Horizon.label()}: #{host} is on a private network\n")
@@ -103,7 +104,13 @@ defmodule Horizon.Proxy.Http do
     case result do
       {:ok, {:sent, status}} ->
         Logger.info("#{flow.session}: #{conn.method} #{url} -> #{status}")
-        Activity.record(flow.session, :request, status, "#{conn.method} #{scheme}://#{host}#{conn.request_path}")
+
+        Activity.record(flow.session, :request, status, "#{conn.method} #{scheme}://#{host}#{conn.request_path}", %{
+          method: conn.method,
+          url: "#{scheme}://#{host}#{conn.request_path}",
+          host: host
+        })
+
         conn
 
       {:ok, {:pending, _status}} ->
@@ -111,7 +118,15 @@ defmodule Horizon.Proxy.Http do
 
       {:error, error, {:pending, _status}} ->
         Logger.warning("#{flow.session}: #{conn.method} #{url} failed: #{Exception.message(error)}")
-        Activity.record(flow.session, :request, 502, "#{conn.method} #{scheme}://#{host}#{conn.request_path} failed")
+
+        Activity.record(
+          flow.session,
+          :request,
+          502,
+          "#{conn.method} #{scheme}://#{host}#{conn.request_path} failed",
+          %{method: conn.method, url: "#{scheme}://#{host}#{conn.request_path}", host: host}
+        )
+
         send_resp(conn, 502, "#{Horizon.label()}: #{Exception.message(error)}\n")
 
       {:error, _error, {:sent, _status}} ->
@@ -218,7 +233,7 @@ defmodule Horizon.Proxy.Http do
 
       {kept, size, room} ->
         take = min(byte_size(data), room)
-        Process.put(buffer, {[kept | binary_part(data, 0, take)], size + byte_size(data), room - take})
+        Process.put(buffer, {[kept, binary_part(data, 0, take)], size + byte_size(data), room - take})
     end
   end
 
