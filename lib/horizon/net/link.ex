@@ -111,10 +111,17 @@ defmodule Horizon.Net.Link do
   """
   @spec open(GenServer.server(), :inet.port_number(), port()) :: :ok | {:error, term()}
   def open(link, port, socket) do
-    with {:ok, conn} <- GenServer.call(link, {:open, port}),
-         :ok <- :gen_tcp.controlling_process(socket, conn) do
-      send(conn, {:host_socket, socket})
-      :ok
+    with {:ok, conn} <- GenServer.call(link, {:open, port}) do
+      case :gen_tcp.controlling_process(socket, conn) do
+        :ok ->
+          send(conn, {:host_socket, socket})
+          :ok
+
+        # Without its socket the connection would wait for it for good.
+        {:error, reason} ->
+          Process.exit(conn, :shutdown)
+          {:error, reason}
+      end
     end
   end
 
@@ -287,8 +294,7 @@ defmodule Horizon.Net.Link do
       _none ->
         cond do
           :syn in tcp.flags and :ack not in tcp.flags ->
-            {:ok, conn} = start_conn(state, key, {:accept, tcp, state.router})
-            track(state, key, conn)
+            accept_syn(state, key, tcp)
 
           :rst in tcp.flags ->
             state
@@ -296,6 +302,15 @@ defmodule Horizon.Net.Link do
           true ->
             refuse(state, ip, tcp)
         end
+    end
+  end
+
+  # A connection that cannot be started (its preroute raised) is one SYN
+  # unanswered, not the end of the guest's whole network.
+  defp accept_syn(state, key, tcp) do
+    case start_conn(state, key, {:accept, tcp, state.router}) do
+      {:ok, conn} -> track(state, key, conn)
+      {:error, _reason} -> state
     end
   end
 

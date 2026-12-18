@@ -59,10 +59,17 @@ defmodule Horizon.Proxy.Flows do
     {:reply, :ok, Map.put(monitors, Process.monitor(flow.conn), port)}
   end
 
+  # The port may have been given to a newer connection by now, whose flow
+  # is not this one's to forget.
   @impl true
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, monitors) do
+  def handle_info({:DOWN, ref, :process, pid, _reason}, monitors) do
     {port, monitors} = Map.pop(monitors, ref)
-    :ets.delete(@table, port)
+
+    case :ets.lookup(@table, port) do
+      [{_port, %{conn: ^pid}}] -> :ets.delete(@table, port)
+      _replaced -> :ok
+    end
+
     {:noreply, monitors}
   end
 end

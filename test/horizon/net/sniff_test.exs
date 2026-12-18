@@ -31,6 +31,31 @@ defmodule Horizon.Net.SniffTest do
     assert Sniff.classify(binary_part(hello, 0, 100)) == :more
   end
 
+  test "a name is taken as policy knows it: without the dot a full name may end in" do
+    hello = client_hello(server_name_indication: ~c"api.example.com")
+    dotted = String.replace(hello, "api.example.com", "pi.example.com.")
+
+    assert {:tls, %{host: "pi.example.com"}} = Sniff.classify(dotted)
+    assert Sniff.classify("GET / HTTP/1.1\r\nHost: Example.com.\r\n\r\n") == {:http, %{host: "example.com"}}
+  end
+
+  test "what is not a host name names no host, so it cannot be read two ways" do
+    hello = client_hello(server_name_indication: ~c"api.example.com")
+
+    assert {:tls, %{host: nil}} = Sniff.classify(String.replace(hello, "api.example.com", "evil.test#.a.com"))
+    assert Sniff.classify("GET / HTTP/1.1\r\nHost: 127.0.0.1#\r\n\r\n") == {:http, %{host: nil}}
+    assert Sniff.classify("GET / HTTP/1.1\r\nHost: evil.test/x?.example.com\r\n\r\n") == {:http, %{host: nil}}
+    assert Sniff.classify("GET / HTTP/1.1\r\nHost: user@example.com\r\n\r\n") == {:http, %{host: nil}}
+
+    assert Sniff.host_name("10.0.0.1") == "10.0.0.1"
+    assert Sniff.host_name("under_score.example.com") == "under_score.example.com"
+    assert Sniff.host_name("") == nil
+    assert Sniff.host_name(".") == nil
+    assert Sniff.host_name("a..b") == nil
+    assert Sniff.host_name(String.duplicate("a", 254)) == nil
+    assert Sniff.host_name(<<"caf", 0xC3, 0xA9, ".example">>) == nil
+  end
+
   test "HTTP: the host header, without its port" do
     request = "GET /path HTTP/1.1\r\nUser-Agent: x\r\nHost: Example.com:8080\r\n\r\n"
     assert Sniff.classify(request) == {:http, %{host: "example.com"}}

@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Fix: a name the guest gave for a host (a TLS server name, a `Host`
+  header, a name it had resolved) went into the URL a request was relayed
+  to as it was. One like `127.0.0.1:5432#.example.com` matched a rule for
+  `*.example.com`, passed the check on private addresses as a name that
+  does not resolve, and was then requested from `127.0.0.1:5432`, with
+  the headers the policy sets for the rule. Only a host name or an IPv4
+  address is taken for one now (`Horizon.Net.Sniff.host_name/1`), without
+  the dot a full name may end in, so `example.com.` gets the policy of
+  `example.com`; a request for anything else is answered 400.
+- Fix: a policy that answered `:allow` for a connection had it connected
+  without the check that keeps guests from private addresses.
+- Fix: a guest offering a TCP segment size of 0 sent its connection into
+  sending empty segments without end.
+- Fix: an upstream's `100 Continue` was relayed as its answer (uploads
+  sent with `Expect: 100-continue`, as the AWS tools do), and the answer
+  to a `HEAD` lost its `content-length`.
+- Fix: a connection that ended by a reset left its writer process behind,
+  and one refused on its first bytes crashed on what the guest had sent
+  meanwhile. A preroute function that raises loses that connection, not
+  the link.
+- Fix: a UDP endpoint kept every destination it ever sent to, and reached
+  no new one after 1024. A destination is forgotten after three minutes
+  without a datagram either way.
+- Fix: the git door ran a second command on a session that had one, the
+  first forge connection left open; its SSH daemon is stopped with it.
 - UDP beyond DNS, DHCP and NTP, for a link given a `:datagram` function
   (`Horizon.Proxy.Router.route_datagram/1`): each guest UDP endpoint gets
   a `Horizon.Net.Udp`, one host socket relaying to the destinations the

@@ -52,6 +52,17 @@ defmodule Horizon.Proxy.RouterTest do
     assert Router.route_datagram(datagram(<<93, 184, 216, 41>>, 443)) == {:relay, {93, 184, 216, 41}, 443}
   end
 
+  test "a private address is refused however the policy words letting a connection through" do
+    flow = %{syn(<<127, 0, 0, 1>>, 5432) | kind: :unknown}
+
+    TestHooks.put_defaults(%{unknown: :passthrough})
+    assert Router.route(flow) == :reject
+
+    TestHooks.put_defaults(%{unknown: :allow})
+    assert Router.route(flow) == :reject
+    assert {:connect, {93, 184, 216, 34}, 5432, nil} = Router.route(%{flow | dst_ip: <<93, 184, 216, 34>>})
+  end
+
   test "connects first when every kind of connection would be passed through" do
     TestHooks.put_defaults(%{tls: :passthrough, http: :passthrough})
     assert {:connect, {93, 184, 216, 34}, 443, observer} = Router.preroute(syn(<<93, 184, 216, 34>>, 443))

@@ -19,6 +19,8 @@ defmodule Horizon.Net.Sniff do
   @max_tls_record 16_384 + 2048
   @max_http_head 16_384
   @http_method ~r/\A(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE) /
+  @host_name ~r/\A[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\z/
+  @max_host_name 253
 
   @doc """
   Classifies `data`, the bytes received so far.
@@ -49,12 +51,31 @@ defmodule Horizon.Net.Sniff do
     end
   end
 
+  @doc """
+  A name a guest gave for the host it wants, as policy is asked about it
+  and as it is connected to: in lower case, without the dot a fully
+  qualified name may end in. Nil for anything that is not a host name or
+  an IPv4 address.
+
+  The name is the guest's to choose, and it ends up in the URL a request
+  is relayed to. One like `127.0.0.1#.example.com` would match a rule for
+  `*.example.com` and then be requested from `127.0.0.1`, so nothing but
+  the characters of a host name is let through.
+  """
+  @spec host_name(binary()) :: String.t() | nil
+  def host_name(name) when byte_size(name) <= @max_host_name + 1 do
+    name = name |> String.downcase(:ascii) |> String.replace_suffix(".", "")
+    if byte_size(name) <= @max_host_name and Regex.match?(@host_name, name), do: name
+  end
+
+  def host_name(_too_long), do: nil
+
   defp printable_prefix?(data),
     do: data == <<>> or String.match?(data, ~r/\A[A-Z]+ ?\z/) or String.starts_with?("SSH-", data)
 
   defp http_host(data) do
     case Regex.run(~r/\r\nhost:[ \t]*([^\r\n]+?)[ \t]*\r\n/i, data) do
-      [_all, host] -> host |> String.split(":") |> hd() |> String.downcase()
+      [_all, host] -> host |> String.split(":") |> hd() |> host_name()
       nil -> nil
     end
   end
@@ -74,7 +95,7 @@ defmodule Horizon.Net.Sniff do
   defp extensions(<<0::16, size::16, body::binary-size(size), rest::binary>>, acc) do
     host =
       case body do
-        <<_list::16, 0, name_size::16, name::binary-size(name_size), _::binary>> -> String.downcase(name)
+        <<_list::16, 0, name_size::16, name::binary-size(name_size), _::binary>> -> host_name(name)
         _other -> nil
       end
 

@@ -43,7 +43,13 @@ defmodule Horizon.Git.Channel do
   @impl true
   def handle_ssh_msg({:ssh_cm, up, message}, %{up: up} = state) when up != nil, do: from_forge(message, state)
 
-  # From the guest.
+  # From the guest. A session runs one command: a second would leave the
+  # first one's forge connection open, its output taken for the guest's.
+  def handle_ssh_msg({:ssh_cm, conn, {:exec, ch, want_reply, _command}}, %{up: up} = state) when up != nil do
+    :ssh_connection.reply_request(conn, want_reply, :failure, ch)
+    {:ok, state}
+  end
+
   def handle_ssh_msg({:ssh_cm, conn, {:exec, ch, want_reply, command}}, state) do
     :ssh_connection.reply_request(conn, want_reply, :success, ch)
     state = %{state | conn: conn, ch: ch}

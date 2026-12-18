@@ -21,7 +21,13 @@ defmodule Horizon.Net.LinkTest do
 
     router = fn flow ->
       send(test, {:routed, flow})
-      if flow.dst_port == 9, do: :reject, else: {:connect, {127, 0, 0, 1}, echo_port, nil}
+
+      cond do
+        flow.dst_port == 9 -> :reject
+        # Slow to refuse, so that what the guest sends meanwhile is waiting.
+        flow.dst_port == 10 -> Process.sleep(100) && :reject
+        true -> {:connect, {127, 0, 0, 1}, echo_port, nil}
+      end
     end
 
     link =
@@ -89,6 +95,50 @@ defmodule Horizon.Net.LinkTest do
     assert :rst in recv_until(guest, &(:rst in &1.flags)).flags
   end
 
+  test "data already on its way when a route is refused does not crash the connection", %{guest: guest} do
+    send_tcp(guest, 10, %{seq: 5, ack: 0, flags: [:syn]})
+    syn_ack = recv_tcp(guest)
+    send_tcp(guest, 10, %{seq: 6, ack: syn_ack.seq + 1, flags: [:ack, :psh], payload: "\x00\x01\x02\x03\x04"})
+    send_tcp(guest, 10, %{seq: 11, ack: syn_ack.seq + 1, flags: [:ack, :psh], payload: "more"})
+
+    assert_receive {:routed, %{dst_port: 10, conn: conn}}
+    ref = Process.monitor(conn)
+    assert_receive {:DOWN, ^ref, :process, ^conn, reason}, 1_000
+    assert reason == :normal
+  end
+
+  test "a connection the guest resets leaves no process behind", %{guest: guest, echo: echo, link: link} do
+    send_tcp(guest, 80, %{seq: 1000, ack: 0, flags: [:syn], options: %{mss: 1460}})
+    syn_ack = recv_tcp(guest)
+    request = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    send_tcp(guest, 80, %{seq: 1001, ack: syn_ack.seq + 1, flags: [:ack, :psh], payload: request})
+
+    assert_receive {:routed, %{conn: conn}}
+    {:ok, upstream} = :gen_tcp.accept(echo, 1_000)
+    assert {:ok, ^request} = :gen_tcp.recv(upstream, byte_size(request), 1_000)
+
+    {:links, links} = Process.info(conn, :links)
+    helpers = for pid <- links, is_pid(pid), pid != link, do: {pid, Process.monitor(pid)}
+    assert helpers != []
+
+    send_tcp(guest, 80, %{seq: 1001 + byte_size(request), ack: syn_ack.seq + 1, flags: [:rst]})
+    for {pid, ref} <- helpers, do: assert_receive({:DOWN, ^ref, :process, ^pid, _reason}, 1_000)
+  end
+
+  @tag timeout: 10_000
+  test "a guest that offers no segment size is still sent data", %{guest: guest, echo: echo} do
+    send_tcp(guest, 80, %{seq: 1000, ack: 0, flags: [:syn], options: %{mss: 0}})
+    syn_ack = recv_tcp(guest)
+    request = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    send_tcp(guest, 80, %{seq: 1001, ack: syn_ack.seq + 1, flags: [:ack, :psh], payload: request})
+
+    {:ok, upstream} = :gen_tcp.accept(echo, 1_000)
+    :ok = :gen_tcp.send(upstream, "hello")
+    :ok = :gen_tcp.close(upstream)
+
+    assert {"hello", _fin} = collect(guest, 80, syn_ack.seq + 1, 1001 + byte_size(request), <<>>)
+  end
+
   test "segments for no known connection are reset", %{guest: guest} do
     send_tcp(guest, 80, %{seq: 77, ack: 88, flags: [:ack], payload: "stray"})
     reset = recv_tcp(guest)
@@ -124,7 +174,7 @@ defmodule Horizon.Net.LinkTest do
   end
 
   test "leases the guest its address over DHCP, broadcast while it has none", %{guest: guest} do
-    discover = Horizon.Net.DhcpTest.message(1, broadcast: true)
+    discover = Horizon.DhcpMessages.message(1, broadcast: true)
     :ok = :gen_tcp.send(guest, udp(<<0::32>>, <<255, 255, 255, 255>>, 68, 67, discover))
 
     assert <<0xFFFFFFFFFFFF::48, _src::binary-6, _rest::binary>> = frame = recv_frame(guest)
@@ -132,7 +182,7 @@ defmodule Horizon.Net.LinkTest do
     assert {:udp, %{src: @gateway_ip, dst: <<255, 255, 255, 255>>}, %{src_port: 67, dst_port: 68, payload: payload}} =
              Packet.parse(frame)
 
-    offer = Horizon.Net.DhcpTest.parse(payload)
+    offer = Horizon.DhcpMessages.parse(payload)
     assert offer.yiaddr == @guest_ip
     assert offer.options[53] == <<2>>
   end
@@ -182,6 +232,16 @@ defmodule Horizon.Net.LinkTest do
       {:ok, guest} = :gen_tcp.connect({:local, path}, 0, [:binary, packet: 4, active: false])
       wait_until(fn -> Link.up?(link) end)
       guest
+    end
+
+    @tag capture_log: true
+    test "a preroute that fails loses that connection, not the link" do
+      guest = prerouted_link(fn flow -> if flow.dst_port == 81, do: raise("no answer"), else: :sniff end)
+
+      send_tcp(guest, 81, %{seq: 1, ack: 0, flags: [:syn]})
+      send_tcp(guest, 80, %{seq: 1, ack: 0, flags: [:syn]})
+
+      assert %{flags: [:syn, :ack], src_port: 80} = recv_tcp(guest)
     end
 
     test "connects upstream before answering the SYN, then relays, and records the TLS name" do

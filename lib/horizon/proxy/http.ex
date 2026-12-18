@@ -21,6 +21,7 @@ defmodule Horizon.Proxy.Http do
   import Plug.Conn
 
   alias Horizon.Activity
+  alias Horizon.Net.Sniff
   alias Horizon.Proxy.Capture
   alias Horizon.Proxy.Flows
 
@@ -43,10 +44,14 @@ defmodule Horizon.Proxy.Http do
     end
   end
 
+  # The name is the guest's, or one it had resolved: only a host name goes
+  # on to the policy and into the URL (`Horizon.Net.Sniff.host_name/1`).
   defp forward(conn, flow) do
-    host = flow.host || conn.host
+    named = flow.host || conn.host
+    host = Sniff.host_name(named)
 
     cond do
+      host == nil -> refuse_name(conn, flow, named)
       not reachable?(host, flow.dst_port) -> refuse_private(conn, flow, host)
       response = answered(conn, flow, host) -> respond_instead(conn, flow, host, response)
       answer = body_answer(conn, flow, host) -> answer_from_body(conn, flow, host, answer)
@@ -114,6 +119,11 @@ defmodule Horizon.Proxy.Http do
     )
 
     conn |> merge_resp_headers(headers) |> send_resp(status, body)
+  end
+
+  defp refuse_name(conn, flow, named) do
+    Logger.warning("#{Horizon.who(flow)}: refused #{conn.method} to #{inspect(named)}, not a host name")
+    send_resp(conn, 400, "#{Horizon.label()}: #{inspect(named)} is not a host name\n")
   end
 
   defp refuse_private(conn, flow, host) do
@@ -302,14 +312,27 @@ defmodule Horizon.Proxy.Http do
 
   defp respond({:status, status}, {:pending, _previous}), do: {:cont, {:pending, status}}
 
+  # An interim response (100 Continue) is not the answer, which follows.
+  # The guest's own `Expect` was answered by the listener it sent it to.
+  defp respond({:headers, _headers}, {:pending, status}) when status in 100..199 and status != 101,
+    do: {:cont, {:pending, nil}}
+
   defp respond({:headers, headers}, {:pending, status}) do
     if Process.get(:horizon_capture_response), do: Process.put(:horizon_capture_headers, headers)
     conn = Process.get(:horizon_conn)
-    headers = Enum.reject(headers, fn {name, _value} -> name in @hop_by_hop or name == "content-length" end)
+    # No body follows these, so the length the upstream gave is the only
+    # one there is: of what a GET would have sent. Any other is chunked.
+    bodyless? = conn.method == "HEAD" or status in [204, 304]
+
+    headers =
+      Enum.reject(headers, fn {name, _value} ->
+        name in @hop_by_hop or (name == "content-length" and not bodyless?)
+      end)
+
     conn = %{conn | resp_headers: headers}
 
     conn =
-      if conn.method == "HEAD" or status in [204, 304] do
+      if bodyless? do
         send_resp(conn, status, "")
       else
         send_chunked(conn, status)

@@ -72,6 +72,8 @@ defmodule Horizon.Net.Conn do
   @connect_timeout 15_000
   @rto_initial 250
   @rto_max 4_000
+  # The least a guest's segment size is taken to be, whatever it offers.
+  @min_mss 88
   @max_retries 10
   @linger 60_000
 
@@ -291,6 +293,9 @@ defmodule Horizon.Net.Conn do
   def terminate(_reason, state) do
     # A connection that ended before it said anything is still recorded.
     observe(state, flow(state, :unknown, %{}))
+    # A normal exit does not take a linked process along, and the writer
+    # waits for its next write for good.
+    if state.writer, do: Process.exit(state.writer, :shutdown)
     if state.host, do: :gen_tcp.close(state.host)
     :ok
   end
@@ -464,6 +469,8 @@ defmodule Horizon.Net.Conn do
   end
 
   defp accept(%{phase: :bridged} = state, data), do: deliver(state, data)
+  # Refused, and reset already: what the guest had sent by then is dropped.
+  defp accept(%{phase: :rejected} = state, _data), do: state
 
   defp finish_observing(state, classification) do
     {kind, details} =
@@ -529,8 +536,16 @@ defmodule Horizon.Net.Conn do
 
     with {:ok, socket} <- :gen_tcp.connect(address, port, options, @connect_timeout) do
       if on_connect, do: on_connect.(socket)
-      :ok = :gen_tcp.controlling_process(socket, owner)
-      {:ok, socket}
+
+      # The connection may be over by now: the guest reset it meanwhile.
+      case :gen_tcp.controlling_process(socket, owner) do
+        :ok ->
+          {:ok, socket}
+
+        {:error, reason} ->
+          :gen_tcp.close(socket)
+          {:error, reason}
+      end
     end
   end
 
@@ -636,7 +651,9 @@ defmodule Horizon.Net.Conn do
 
   # Window scaling is only in effect when both ends offered it.
   defp learn_options(state, tcp) do
-    mss = min(tcp.options[:mss] || 536, state.link.mtu - 40)
+    # A segment size of nothing would have transmit/1 send empty segments
+    # without end.
+    mss = (tcp.options[:mss] || 536) |> max(@min_mss) |> min(state.link.mtu - 40)
 
     case {state.state, tcp.options[:wscale]} do
       {_any, nil} -> %{state | mss: mss, snd_shift: 0, rcv_shift: 0}

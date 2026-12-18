@@ -44,6 +44,9 @@ defmodule Horizon.Git.Ssh do
 
   @impl true
   def init(opts) do
+    # The daemon is not linked to this process: it is stopped in
+    # terminate/2, which a shutdown only reaches when exits are trapped.
+    Process.flag(:trap_exit, true)
     dir = Keyword.fetch!(opts, :dir)
     ensure_host_key!(dir)
 

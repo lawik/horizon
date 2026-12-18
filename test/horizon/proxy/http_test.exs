@@ -166,6 +166,46 @@ defmodule Horizon.Proxy.HttpTest do
     assert exchange(socket, :gen_tcp, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n") =~ "HTTP/1.1 403"
   end
 
+  test "a name that is not a host name is refused, not made into a URL", %{port: port} do
+    # Read as a URL, what follows the # is a fragment: the request would go
+    # to loopback, past the check below, with the headers of the name's rule.
+    TestHooks.put_setting(:allow_private_networks, false)
+    TestHooks.put_headers([{"*.example.com", "authorization", "Bearer real"}])
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, %{flow(:http, port) | host: "127.0.0.1:#{port}#.example.com"})
+
+    response = exchange(socket, :gen_tcp, "GET / HTTP/1.1\r\nHost: ignored.example\r\n\r\n")
+    assert response =~ "HTTP/1.1 400"
+    refute response =~ "Bearer real"
+  end
+
+  test "an upstream's 100 Continue is not taken for its answer", %{port: port} do
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+
+    request =
+      "POST /v1/things HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello"
+
+    response = exchange(socket, :gen_tcp, request)
+    assert response =~ "HTTP/1.1 201"
+    assert response =~ "POST /v1/things?\nhello\n"
+  end
+
+  test "the answer to a HEAD keeps the length the upstream gave", %{port: port} do
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+
+    get = exchange(socket, :gen_tcp, "GET /sized HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    [_head, chunked] = String.split(get, "\r\n\r\n", parts: 2)
+    {size, _rest} = Integer.parse(chunked, 16)
+
+    :ok = :gen_tcp.send(socket, "HEAD /sized HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    {:ok, head} = :gen_tcp.recv(socket, 0, 2_000)
+    assert head =~ "HTTP/1.1 201"
+    # The upstream echoes the method, one letter longer here.
+    assert head =~ "content-length: #{size + 1}\r\n"
+  end
+
   test "private addresses are refused unless allowed", %{port: port} do
     TestHooks.put_setting(:allow_private_networks, false)
     {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])

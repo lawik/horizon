@@ -191,6 +191,9 @@ defmodule Horizon.Proxy.Router do
   # that ends up passed through is checked like one the policy passed.
   defp effective(:mitm, kind) when kind in [:unknown, :ssh], do: :passthrough
   defp effective(:git, kind) when kind != :ssh, do: :passthrough
+  # `:allow` is the policy's word for a name that may resolve; for a
+  # connection it can only mean this.
+  defp effective(:allow, _kind), do: :passthrough
   defp effective(action, _kind), do: action
 
   # Passed through, a guest could otherwise talk to the host's loopback

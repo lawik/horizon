@@ -18,7 +18,10 @@ defmodule Horizon.Net.Udp do
   to. Anything else is dropped, so nothing reaches a guest that it did
   not reach out to.
 
-  The process stops after #{div(180_000, 1000)} seconds without a datagram either way.
+  The process stops after #{div(180_000, 1000)} seconds without a datagram either way,
+  and a destination is forgotten after as long without one to or from it:
+  an endpoint that stays up (tailscale's one socket) would otherwise fill
+  its table of destinations for good, and reach no new one.
   """
 
   use GenServer, restart: :temporary
@@ -30,6 +33,8 @@ defmodule Horizon.Net.Udp do
   @tick_ms 30_000
   @active 100
   @max_peers 1024
+  # How many ticks a destination is kept without a datagram to or from it.
+  @idle_ticks div(@idle_ms, @tick_ms)
 
   @typedoc """
   What a `:datagram` function is given for a destination: a flow like a
@@ -70,6 +75,8 @@ defmodule Horizon.Net.Udp do
            routes: %{},
            # {address, port} relayed to => {dst_ip, dst_port}
            peers: %{},
+           # {dst_ip, dst_port} => ticks since a datagram to or from it
+           idle: %{},
            last: now()
          }}
 
@@ -81,6 +88,7 @@ defmodule Horizon.Net.Udp do
   @impl true
   def handle_info({:datagram, dst_ip, dst_port, payload}, state) do
     {route, state} = route(state, {dst_ip, dst_port})
+    state = used(state, {dst_ip, dst_port})
 
     case route do
       {:relay, address, port} ->
@@ -110,7 +118,7 @@ defmodule Horizon.Net.Udp do
               ),
             do: Link.transmit(link, frame)
 
-        {:noreply, %{state | last: now()}}
+        {:noreply, used(%{state | last: now()}, {dst_ip, dst_port})}
 
       _unasked ->
         {:noreply, state}
@@ -127,7 +135,7 @@ defmodule Horizon.Net.Udp do
       {:stop, :normal, state}
     else
       Process.send_after(self(), :tick, @tick_ms)
-      {:noreply, recheck(state)}
+      {:noreply, state |> recheck() |> age()}
     end
   end
 
@@ -185,9 +193,31 @@ defmodule Horizon.Net.Udp do
   end
 
   defp forget(state, destination, {:relay, address, port}),
-    do: %{state | routes: Map.delete(state.routes, destination), peers: Map.delete(state.peers, {address, port})}
+    do: %{
+      state
+      | routes: Map.delete(state.routes, destination),
+        peers: Map.delete(state.peers, {address, port}),
+        idle: Map.delete(state.idle, destination)
+    }
 
-  defp forget(state, destination, :drop), do: %{state | routes: Map.delete(state.routes, destination)}
+  defp forget(state, destination, :drop),
+    do: %{state | routes: Map.delete(state.routes, destination), idle: Map.delete(state.idle, destination)}
+
+  # Only a destination with an answer is kept count of: one over the limit
+  # has none to forget.
+  defp used(state, destination) when is_map_key(state.routes, destination),
+    do: %{state | idle: Map.put(state.idle, destination, 0)}
+
+  defp used(state, _destination), do: state
+
+  defp age(state) do
+    Enum.reduce(state.routes, state, fn {destination, route}, state ->
+      case Map.get(state.idle, destination, 0) + 1 do
+        ticks when ticks >= @idle_ticks -> forget(state, destination, route)
+        ticks -> %{state | idle: Map.put(state.idle, destination, ticks)}
+      end
+    end)
+  end
 
   defp now(), do: System.monotonic_time(:millisecond)
 end

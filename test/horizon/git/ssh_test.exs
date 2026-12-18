@@ -106,6 +106,20 @@ defmodule Horizon.Git.SshTest do
     assert result.status == 0
   end
 
+  test "a session runs one command: a second is refused", %{forge: forge, guest_dir: guest_dir} do
+    grant(forge, self())
+    conn = guest(guest_dir)
+    {:ok, ch} = :ssh_connection.session_channel(conn, 5_000)
+
+    :success = :ssh_connection.exec(conn, ch, ~c"git-upload-pack 'owner/allowed.git'", 5_000)
+    assert :ssh_connection.exec(conn, ch, ~c"git-receive-pack 'owner/allowed.git'", 5_000) == :failure
+    :ssh_connection.send_eof(conn, ch)
+
+    assert collect(conn, ch, %{out: "", err: "", status: nil}).status == 0
+    assert_received {:authorize, "vm1", "github.com", :fetch, "owner/allowed"}
+    refute_received {:authorize, "vm1", "github.com", :push, _repo}
+  end
+
   test "a push is authorized as a push", %{forge: forge, guest_dir: guest_dir} do
     grant(forge, self())
     result = run(guest(guest_dir), ~c"git-receive-pack '/owner/allowed'")
