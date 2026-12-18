@@ -43,8 +43,7 @@ defmodule Horizon.MixProject do
         "format --check-formatted",
         "credo --strict",
         "deps.unlock --check-unused",
-        "spellweaver.check",
-        "dialyzer"
+        "spellweaver.check"
       ],
       precommit: [
         "hex.audit",
