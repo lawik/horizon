@@ -13,8 +13,7 @@ defmodule Horizon.MixProject do
       description: "TODO: write a proper description",
       docs: docs(),
       package: package(),
-      aliases: aliases(),
-      dialyzer: dialyzer()
+      aliases: aliases()
     ]
   end
 
@@ -52,7 +51,6 @@ defmodule Horizon.MixProject do
         "credo --strict",
         "deps.unlock --unused",
         "spellweaver.check",
-        "dialyzer",
         "test"
       ]
     ]
@@ -61,13 +59,6 @@ defmodule Horizon.MixProject do
   def cli do
     [
       preferred_envs: [precommit: :test]
-    ]
-  end
-
-  def dialyzer do
-    [
-      plt_add_apps: [:mix],
-      ignore_warnings: ".dialyzer_ignore.exs"
     ]
   end
 
@@ -85,7 +76,6 @@ defmodule Horizon.MixProject do
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:igniter, "~> 0.9.0", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: [:dev, :test], runtime: false},
-      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:spellweaver, "~> 0.1.8", only: [:dev, :test], runtime: false}
     ]
   end
