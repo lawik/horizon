@@ -14,6 +14,8 @@ defmodule Horizon.Proxy.Router do
     * `:deny` resets it.
     * `:git` sends an SSH connection to the git door (`Horizon.Git.Ssh`).
 
+  `route_datagram/1` decides guest UDP, per destination (`Horizon.Net.Udp`).
+
   `preroute/1` is the same decision taken earlier, on the guest's SYN,
   from the name the guest resolved the address as: when the policy's
   answer does not depend on what the connection turns out to carry, it is
@@ -90,6 +92,55 @@ defmodule Horizon.Proxy.Router do
         :sniff
     end
   end
+
+  @doc """
+  Decides where a guest's UDP to a destination goes: relayed to it as it
+  is, or dropped. UDP cannot be intercepted, so only a destination the
+  policy passes through for `:udp` is relayed, and only when every name
+  the guest resolved its address as is passed through for `:tls` too:
+  otherwise QUIC would be a way around interception and refusals. The
+  gateway, the control plane, private addresses (unless allowed) and
+  multicast and broadcast addresses are never relayed to.
+
+  Logged and recorded like a connection, unless `flow.quiet`: an answer
+  already given being checked again.
+  """
+  @spec route_datagram(map()) :: Horizon.Net.Udp.route()
+  def route_datagram(flow) do
+    names =
+      case Dns.names_for(flow.session, flow.dst_ip) do
+        [] -> [nil]
+        names -> names
+      end
+
+    flow = %{flow | host: hd(names)}
+    actions = for host <- names, uniq: true, do: decide_datagram(%{flow | host: host})
+    action = if actions == [:passthrough], do: :passthrough, else: :deny
+
+    unless Map.get(flow, :quiet, false), do: record(flow, action)
+
+    if action == :passthrough,
+      do: {:relay, List.to_tuple(:binary.bin_to_list(flow.dst_ip)), flow.dst_port},
+      else: :drop
+  end
+
+  defp decide_datagram(flow) do
+    hooks = Horizon.hooks()
+    udp = hooks.decide(flow.session, :udp, flow.host, flow.dst_port)
+    tls = if flow.host, do: hooks.decide(flow.session, :tls, flow.host, flow.dst_port), else: :passthrough
+
+    cond do
+      udp != :passthrough -> :deny
+      tls != :passthrough -> :deny
+      flow.dst_ip == Net.gateway_ip() -> :deny
+      multicast_or_broadcast?(flow.dst_ip) -> :deny
+      Net.control_plane?(flow.dst_ip, flow.dst_port) -> :deny
+      private_refused?(flow.dst_ip) -> :deny
+      true -> :passthrough
+    end
+  end
+
+  defp multicast_or_broadcast?(<<first, _::24>>), do: first >= 224
 
   # The name the connection gave for itself wins over the DNS one. A
   # connection already passed through that turns out to be for a name the

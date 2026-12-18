@@ -324,6 +324,78 @@ defmodule Horizon.Net.LinkTest do
     assert {:error, :timeout} = :gen_tcp.recv(guest, 0, 300)
   end
 
+  test "UDP other than DNS, DHCP and NTP is dropped when the link relays none", %{guest: guest} do
+    :ok = :gen_tcp.send(guest, udp(@guest_ip, @remote_ip, 40_000, 51_820, "handshake"))
+    assert {:error, :timeout} = :gen_tcp.recv(guest, 0, 300)
+  end
+
+  describe "with a datagram function" do
+    setup do
+      path = Path.join(System.tmp_dir!(), "gnd-udp-#{System.unique_integer([:positive])}.sock")
+      {:ok, server} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, server_port} = :inet.port(server)
+      test = self()
+
+      # The guest's UDP to @remote_ip:51820 goes to the local server; the
+      # rest is dropped.
+      datagram = fn flow ->
+        send(test, {:datagram, flow})
+        if flow.dst_port == 51_820, do: {:relay, {127, 0, 0, 1}, server_port}, else: :drop
+      end
+
+      link =
+        start_supervised!(
+          {Link,
+           socket_path: path,
+           session: "test",
+           guest_ip: @guest_ip,
+           gateway_ip: @gateway_ip,
+           guest_mac: @guest_mac,
+           router: fn _flow -> :reject end,
+           datagram: datagram},
+          id: :udp_link
+        )
+
+      {:ok, guest} = :gen_tcp.connect({:local, path}, 0, [:binary, packet: 4, active: false])
+      wait_until(fn -> Link.up?(link) end)
+      %{udp_guest: guest, server: server}
+    end
+
+    test "relays both ways, answered as the destination the guest sent to", %{udp_guest: guest, server: server} do
+      :ok = :gen_tcp.send(guest, udp(@guest_ip, @remote_ip, 40_000, 51_820, "handshake"))
+
+      assert_receive {:datagram,
+                      %{kind: :udp, session: "test", dst_ip: @remote_ip, dst_port: 51_820, guest_port: 40_000}}
+
+      assert {:ok, {{127, 0, 0, 1}, relay_port, "handshake"}} = :gen_udp.recv(server, 0, 1_000)
+
+      :ok = :gen_udp.send(server, {127, 0, 0, 1}, relay_port, "response")
+
+      assert {:udp, %{src: @remote_ip, dst: @guest_ip}, %{src_port: 51_820, dst_port: 40_000, payload: "response"}} =
+               guest |> recv_frame() |> Packet.parse()
+
+      # The same endpoint reuses its relay, and is decided once per destination.
+      :ok = :gen_tcp.send(guest, udp(@guest_ip, @remote_ip, 40_000, 51_820, "keepalive"))
+      assert {:ok, {{127, 0, 0, 1}, ^relay_port, "keepalive"}} = :gen_udp.recv(server, 0, 1_000)
+      refute_received {:datagram, _flow}
+    end
+
+    test "nothing reaches the guest from where it did not send", %{udp_guest: guest, server: server} do
+      :ok = :gen_tcp.send(guest, udp(@guest_ip, @remote_ip, 40_001, 51_820, "hello"))
+      assert {:ok, {_address, relay_port, "hello"}} = :gen_udp.recv(server, 0, 1_000)
+
+      {:ok, stranger} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      :ok = :gen_udp.send(stranger, {127, 0, 0, 1}, relay_port, "unasked")
+      assert {:error, :timeout} = :gen_tcp.recv(guest, 0, 300)
+    end
+
+    test "a dropped destination is not relayed", %{udp_guest: guest, server: server} do
+      :ok = :gen_tcp.send(guest, udp(@guest_ip, @remote_ip, 40_002, 3478, "stun"))
+      assert_receive {:datagram, %{dst_port: 3478}}
+      assert {:error, :timeout} = :gen_udp.recv(server, 0, 300)
+    end
+  end
+
   defp udp(src_ip, dst_ip, src_port, dst_port, payload),
     do: Packet.udp_frame(@guest_mac, <<0xFFFFFFFFFFFF::48>>, src_ip, dst_ip, src_port, dst_port, payload)
 

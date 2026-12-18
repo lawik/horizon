@@ -6,6 +6,38 @@ defmodule Horizon.Net.PacketTest do
   @guest_mac <<0x52, 0x54, 0, 1, 2, 3>>
   @gateway_mac <<0x52, 0x54, 0, 9, 9, 9>>
 
+  test "a UDP datagram larger than the MTU is cut into IPv4 fragments that add back up to it" do
+    payload = :crypto.strong_rand_bytes(4000)
+    gateway = <<10, 0, 2, 2>>
+    guest = <<10, 0, 2, 15>>
+
+    assert [_one] = Packet.udp_frames(@gateway_mac, @guest_mac, gateway, guest, 51_820, 40_000, "small", 1500)
+
+    frames = Packet.udp_frames(@gateway_mac, @guest_mac, gateway, guest, 51_820, 40_000, payload, 1500)
+    assert length(frames) == 3
+
+    {data, ids} =
+      Enum.reduce(frames, {<<>>, []}, fn frame, {data, ids} ->
+        frame = IO.iodata_to_binary(frame)
+        assert byte_size(frame) <= 14 + 1500
+
+        <<_eth::binary-14, header::binary-20, chunk::binary>> = frame
+
+        <<0x45, 0, total::16, id::16, 0::1, df::1, _more::1, offset::13, _ttl, 17, _sum::16, _addresses::binary>> =
+          header
+
+        assert df == 0
+        assert total == 20 + byte_size(chunk)
+        assert Packet.checksum(header) == 0
+        assert offset * 8 == byte_size(data)
+        {data <> chunk, [id | ids]}
+      end)
+
+    assert ids |> Enum.uniq() |> length() == 1
+    assert <<51_820::16, 40_000::16, length::16, 0::16, ^payload::binary>> = data
+    assert length == 8 + 4000
+  end
+
   test "checksum matches the worked example in RFC 1071" do
     data = <<0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7>>
     assert Packet.checksum(data) == Bitwise.bnot(0xDDF2) |> Bitwise.band(0xFFFF)

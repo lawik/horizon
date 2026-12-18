@@ -21,6 +21,37 @@ defmodule Horizon.Proxy.RouterTest do
       conn: self()
     }
 
+  defp datagram(ip, port),
+    do: %{
+      session: "vm",
+      kind: :udp,
+      host: nil,
+      dst_ip: ip,
+      dst_port: port,
+      guest_ip: <<10, 0, 2, 15>>,
+      guest_port: 40_000,
+      origin: nil
+    }
+
+  test "UDP is relayed only where the policy passes it through, never to private or multicast addresses" do
+    assert Router.route_datagram(datagram(<<93, 184, 216, 34>>, 51_820)) == :drop
+
+    TestHooks.put_defaults(%{udp: :passthrough, tls: :passthrough})
+    assert Router.route_datagram(datagram(<<93, 184, 216, 34>>, 51_820)) == {:relay, {93, 184, 216, 34}, 51_820}
+
+    for ip <- [<<192, 168, 1, 1>>, <<10, 0, 2, 2>>, <<127, 0, 0, 1>>, <<224, 0, 0, 251>>, <<255, 255, 255, 255>>],
+        do: assert(Router.route_datagram(datagram(ip, 5353)) == :drop)
+  end
+
+  test "UDP to a name whose TLS is intercepted is dropped, so QUIC cannot go around interception" do
+    TestHooks.put_defaults(%{udp: :passthrough, tls: :passthrough})
+    TestHooks.put_rules([{"intercepted.example", :mitm}])
+    Horizon.Net.Dns.remember_name("vm", "intercepted.example", <<93, 184, 216, 40>>)
+
+    assert Router.route_datagram(datagram(<<93, 184, 216, 40>>, 443)) == :drop
+    assert Router.route_datagram(datagram(<<93, 184, 216, 41>>, 443)) == {:relay, {93, 184, 216, 41}, 443}
+  end
+
   test "connects first when every kind of connection would be passed through" do
     TestHooks.put_defaults(%{tls: :passthrough, http: :passthrough})
     assert {:connect, {93, 184, 216, 34}, 443, observer} = Router.preroute(syn(<<93, 184, 216, 34>>, 443))

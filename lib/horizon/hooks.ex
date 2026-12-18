@@ -12,7 +12,7 @@ defmodule Horizon.Hooks do
 
   @type session :: String.t() | nil
   @type action :: :mitm | :passthrough | :deny | :git
-  @type kind :: :tls | :http | :ssh | :unknown | :dns
+  @type kind :: :tls | :http | :ssh | :unknown | :dns | :udp
   @type headers :: [{String.t(), String.t()}]
 
   @doc """
@@ -20,8 +20,9 @@ defmodule Horizon.Hooks do
   `:dns`, anything but `:deny` lets the name resolve. `:git` sends an
   `:ssh` connection to the git door (`Horizon.Git.Ssh`), which serves git
   fetches and pushes as `git_authorize/4` allows; for any other kind it
-  means passthrough. `host` is `nil`
-  when nothing named the destination.
+  means passthrough. For `:udp` (asked only of links given a `:datagram`
+  function), only `:passthrough` relays it; anything else drops it.
+  `host` is `nil` when nothing named the destination.
   """
   @callback decide(session(), kind(), host :: String.t() | nil, :inet.port_number()) :: action() | :allow
 

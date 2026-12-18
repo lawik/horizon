@@ -14,8 +14,9 @@ defmodule Horizon.Net.Link do
   `Horizon.Net.Conn`, DNS queries go to `Horizon.Net.Dns`, DHCP to
   `Horizon.Net.Dhcp`, NTP to `Horizon.Net.Sntp`, pings to the gateway are
   answered (ICMP is not relayed, so pings to anything else go unanswered),
-  and anything else is dropped. That includes QUIC on purpose,
-  since clients fall back to TCP, which can be inspected.
+  and anything else is dropped. Other UDP is dropped too unless the link
+  is given a `:datagram` function: then each guest UDP endpoint gets a
+  `Horizon.Net.Udp`, which relays what that function allows.
 
   ## Options
 
@@ -27,6 +28,9 @@ defmodule Horizon.Net.Link do
       before the handshake where that is possible, see
       `Horizon.Proxy.Router.preroute/1`. Without it every connection is
       accepted first and routed on its first bytes.
+    * `:datagram`: called for each new destination of guest UDP other
+      than DNS, DHCP and NTP, see `Horizon.Proxy.Router.route_datagram/1`
+      and `Horizon.Net.Udp`. Without it, such UDP is dropped.
     * `:session`: what the guest is called in policy, activity and
       capture
     * `:guest_ip`, `:gateway_ip`, `:netmask`, `:mtu`: the addressing,
@@ -44,10 +48,12 @@ defmodule Horizon.Net.Link do
   alias Horizon.Net.Dns
   alias Horizon.Net.Packet
   alias Horizon.Net.Sntp
+  alias Horizon.Net.Udp
 
   @gateway_mac <<0x52, 0x54, 0x00, 0x67, 0x6E, 0x64>>
   @frames_per_wakeup 200
   @first_local_port 49_152
+  @max_udp_endpoints 256
 
   @type option ::
           {:socket_path, Path.t()}
@@ -57,6 +63,7 @@ defmodule Horizon.Net.Link do
           | {:guest_mac, Packet.mac()}
           | {:router, (map() -> Conn.route())}
           | {:preroute, (map() -> Conn.preroute()) | nil}
+          | {:datagram, (map() -> Udp.route()) | nil}
           | {:netmask, Packet.ip()}
           | {:mtu, pos_integer()}
           | {:lease_seconds, pos_integer()}
@@ -141,6 +148,8 @@ defmodule Horizon.Net.Link do
        guest_mac: Keyword.fetch!(opts, :guest_mac),
        router: Keyword.fetch!(opts, :router),
        preroute: Keyword.get(opts, :preroute),
+       datagram: Keyword.get(opts, :datagram),
+       udp_endpoints: 0,
        mtu: Keyword.get(opts, :mtu, Horizon.Net.mtu()),
        lease_seconds: Keyword.get(opts, :lease_seconds, 86_400),
        conns: %{},
@@ -198,7 +207,7 @@ defmodule Horizon.Net.Link do
   def handle_info({:EXIT, pid, _reason}, state) do
     case Map.pop(state.keys, pid) do
       {nil, _keys} -> {:noreply, state}
-      {key, keys} -> {:noreply, %{state | keys: keys, conns: Map.delete(state.conns, key)}}
+      {key, keys} -> {:noreply, untrack_udp(%{state | keys: keys, conns: Map.delete(state.conns, key)}, key)}
     end
   end
 
@@ -216,7 +225,7 @@ defmodule Horizon.Net.Link do
   defp drop_socket(state) do
     :gen_tcp.close(state.socket)
     for pid <- Map.keys(state.keys), do: Process.exit(pid, :shutdown)
-    %{state | socket: nil}
+    %{state | socket: nil, conns: %{}, keys: %{}, udp_endpoints: 0}
   end
 
   defp handle_frame(state, frame) do
@@ -235,6 +244,9 @@ defmodule Horizon.Net.Link do
 
       {:udp, ip, %{dst_port: 123} = udp} ->
         handle_ntp(state, ip, udp)
+
+      {:udp, ip, udp} ->
+        handle_udp(state, ip, udp)
 
       # Only the gateway answers pings. ICMP is not relayed, and answering
       # for every address would tell the guest all of them are a
@@ -320,6 +332,45 @@ defmodule Horizon.Net.Link do
     segment = %{src_port: tcp.dst_port, dst_port: tcp.src_port, seq: tcp.ack, ack: 0, flags: [:rst], window: 0}
     reply(state, Packet.tcp_frame(@gateway_mac, state.guest_mac, ip.dst, ip.src, segment))
   end
+
+  # Relayed only when the link has a `:datagram` function, from an address
+  # the guest may send from, by one `Horizon.Net.Udp` per guest endpoint.
+  defp handle_udp(%{datagram: nil} = state, _ip, _udp), do: state
+
+  defp handle_udp(state, ip, udp) do
+    key = {:udp, ip.src, udp.src_port}
+
+    cond do
+      not guest_address?(state, ip.src) ->
+        state
+
+      pid = state.conns[key] ->
+        Udp.datagram(pid, ip.dst, udp.dst_port, udp.payload)
+        state
+
+      state.udp_endpoints >= @max_udp_endpoints ->
+        state
+
+      true ->
+        case Udp.start_link(
+               link: wire(state),
+               decide: state.datagram,
+               session: state.session,
+               guest_ip: ip.src,
+               guest_port: udp.src_port
+             ) do
+          {:ok, pid} ->
+            Udp.datagram(pid, ip.dst, udp.dst_port, udp.payload)
+            %{track(state, key, pid) | udp_endpoints: state.udp_endpoints + 1}
+
+          {:error, _reason} ->
+            state
+        end
+    end
+  end
+
+  defp untrack_udp(state, {:udp, _ip, _port}), do: %{state | udp_endpoints: state.udp_endpoints - 1}
+  defp untrack_udp(state, _key), do: state
 
   defp handle_dns(state, ip, udp) do
     %{guest_mac: guest_mac, session: session} = state

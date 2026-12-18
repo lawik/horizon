@@ -12,7 +12,7 @@ defmodule Horizon.TestHooks do
   @defaults %{
     rules: [],
     headers: [],
-    defaults: %{tls: :mitm, http: :mitm, ssh: :passthrough, unknown: :passthrough},
+    defaults: %{tls: :mitm, http: :mitm, ssh: :passthrough, unknown: :passthrough, udp: :deny},
     settings: %{allow_private_networks: false, capture_traffic: false, capture_body_kb: 1024, capture_memory_mb: 256},
     control_plane_port: nil,
     git: nil,

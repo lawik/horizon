@@ -174,6 +174,38 @@ defmodule Horizon.Net.Packet do
     ]
   end
 
+  @doc """
+  Builds the frames carrying a UDP datagram to a link of `mtu`: one
+  frame, or IPv4 fragments of the datagram when it does not fit in one.
+  """
+  @spec udp_frames(mac(), mac(), ip(), ip(), 0..65_535, 0..65_535, binary(), pos_integer()) :: [iodata()]
+  def udp_frames(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, payload, mtu) do
+    length = 8 + byte_size(payload)
+
+    if 20 + length <= mtu do
+      [udp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, payload)]
+    else
+      datagram = <<src_port::16, dst_port::16, length::16, 0::16, payload::binary>>
+      id = :erlang.unique_integer([:positive]) |> rem(65_536)
+      # Every fragment but the last carries a multiple of 8 bytes.
+      size = div(mtu - 20, 8) * 8
+
+      fragment = fn chunk, offset, more ->
+        front = ipv4_front(byte_size(chunk), id, more, offset)
+        [ipv4_header(src_mac, dst_mac, src_ip, dst_ip, front), chunk]
+      end
+
+      fragments(datagram, 0, size, fragment)
+    end
+  end
+
+  defp fragments(data, offset, size, fragment) when byte_size(data) > size do
+    <<chunk::binary-size(^size), rest::binary>> = data
+    [fragment.(chunk, offset, 1) | fragments(rest, offset + size, size, fragment)]
+  end
+
+  defp fragments(data, offset, _size, fragment), do: [fragment.(data, offset, 0)]
+
   @doc "Builds an Ethernet frame carrying an ICMP echo reply for `echo`."
   @spec icmp_echo_reply_frame(mac(), mac(), ip(), ip(), binary()) :: iodata()
   def icmp_echo_reply_frame(src_mac, dst_mac, src_ip, dst_ip, echo) do
@@ -184,6 +216,14 @@ defmodule Horizon.Net.Packet do
   defp ethernet_ipv4(src_mac, dst_mac, src_ip, dst_ip, proto, payload_length) do
     total = 20 + payload_length
     front = <<0x45, 0, total::16, 0::16, 0b010::3, 0::13, 64, proto>>
+    ipv4_header(src_mac, dst_mac, src_ip, dst_ip, front)
+  end
+
+  # A UDP fragment: not "don't fragment", and its offset in 8-byte units.
+  defp ipv4_front(payload_length, id, more, offset),
+    do: <<0x45, 0, 20 + payload_length::16, id::16, 0::1, 0::1, more::1, div(offset, 8)::13, 64, 17>>
+
+  defp ipv4_header(src_mac, dst_mac, src_ip, dst_ip, front) do
     sum = checksum(<<front::binary, 0::16, src_ip::binary, dst_ip::binary>>)
     <<dst_mac::binary, src_mac::binary, @ipv4::16, front::binary, sum::16, src_ip::binary, dst_ip::binary>>
   end

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- UDP beyond DNS, DHCP and NTP, for a link given a `:datagram` function
+  (`Horizon.Proxy.Router.route_datagram/1`): each guest UDP endpoint gets
+  a `Horizon.Net.Udp`, one host socket relaying to the destinations the
+  policy passes through for the new `:udp` kind. Replies reach the guest
+  only from where it sent, larger ones as IPv4 fragments
+  (`Horizon.Net.Packet.udp_frames/8`). Never to the gateway, the control
+  plane, private addresses unless allowed, multicast or broadcast, or a
+  name whose TLS is not passed through (QUIC around interception).
+  Without the option, such UDP is dropped as before.
 - `answer_request/4`, optional: the policy may answer a request from its
   body instead of relaying it, such as a token endpoint answering a
   refresh with the placeholder that names the same login. Asked after
