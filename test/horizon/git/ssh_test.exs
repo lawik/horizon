@@ -63,6 +63,7 @@ defmodule Horizon.Git.SshTest do
         conn: self()
       }
 
+      flow = if origin = opts[:origin], do: Map.put(flow, :origin, origin), else: flow
       :ok = Flows.register_port(port, flow)
     end
 
@@ -118,6 +119,21 @@ defmodule Horizon.Git.SshTest do
     assert collect(conn, ch, %{out: "", err: "", status: nil}).status == 0
     assert_received {:authorize, "vm1", "github.com", :fetch, "owner/allowed"}
     refute_received {:authorize, "vm1", "github.com", :push, _repo}
+  end
+
+  test "the hooks are told which agent is asking", %{forge: forge, guest_dir: guest_dir} do
+    test = self()
+
+    TestHooks.put_git(fn _session, _host, _access, repo, origin ->
+      send(test, {:authorize, repo, origin})
+      {:ok, %{host: "127.0.0.1", port: forge.port, user: "git", key: forge.key, fingerprints: [forge.fingerprint]}}
+    end)
+
+    assert run(guest(guest_dir, origin: "bot"), ~c"git-upload-pack 'owner/allowed.git'").status == 0
+    assert_received {:authorize, "owner/allowed", "bot"}
+
+    assert run(guest(guest_dir), ~c"git-upload-pack 'owner/allowed.git'").status == 0
+    assert_received {:authorize, "owner/allowed", nil}
   end
 
   test "a push is authorized as a push", %{forge: forge, guest_dir: guest_dir} do

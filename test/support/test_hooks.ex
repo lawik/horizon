@@ -41,7 +41,7 @@ defmodule Horizon.TestHooks do
   def put_setting(key, value), do: update(:settings, Map.put(state().settings, key, value))
   def put_control_plane_port(port), do: update(:control_plane_port, port)
 
-  @doc "Answers git_authorize/4 with `fun`, given (session, host, access, repo)."
+  @doc "Answers git_authorize/5 with `fun`, given (session, host, access, repo) and, if it takes five, the origin."
   def put_git(fun), do: update(:git, fun)
 
   @doc "Answers check_request/4 with `fun`, given (session, method, host, path)."
@@ -108,9 +108,10 @@ defmodule Horizon.TestHooks do
     do: port == state().control_plane_port and (match?({127, _, _, _}, address) or Horizon.Net.host_address?(address))
 
   @impl true
-  def git_authorize(session, host, access, repo) do
+  def git_authorize(session, host, access, repo, origin) do
     case state().git do
       nil -> {:deny, "no git here"}
+      fun when is_function(fun, 5) -> fun.(session, host, access, repo, origin)
       fun -> fun.(session, host, access, repo)
     end
   end

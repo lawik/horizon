@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The git door tells the hooks which agent or service is asking:
+  `git_authorize/5` is `git_authorize/4` with the connection's origin
+  (`origin/2`, nil when unknown), asked instead of it when defined, so a
+  key can be one agent's rather than the whole session's.
 - `Horizon.Hooks.observe_response/5` (optional): told of each relayed
   response as it starts, with the request's headers as the guest sent
   them and the upstream's status and headers. For a host to learn from

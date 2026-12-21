@@ -156,9 +156,16 @@ defmodule Horizon.Git.Channel do
     access = if service == :push, do: :push, else: :fetch
 
     result =
-      if function_exported?(hooks, :git_authorize, 4),
-        do: hooks.git_authorize(flow.session, flow.host, access, repo),
-        else: {:deny, "git is not served for #{flow.host}"}
+      cond do
+        function_exported?(hooks, :git_authorize, 5) ->
+          hooks.git_authorize(flow.session, flow.host, access, repo, flow[:origin])
+
+        function_exported?(hooks, :git_authorize, 4) ->
+          hooks.git_authorize(flow.session, flow.host, access, repo)
+
+        true ->
+          {:deny, "git is not served for #{flow.host}"}
+      end
 
     summary = "git #{service} #{flow.host}:#{repo}"
     details = Horizon.tag(%{kind: :git, host: flow.host, repo: repo, service: service}, flow)

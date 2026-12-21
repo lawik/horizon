@@ -19,7 +19,7 @@ defmodule Horizon.Hooks do
   What to do with a connection of `kind` to `host` on `port`. For
   `:dns`, anything but `:deny` lets the name resolve. `:git` sends an
   `:ssh` connection to the git door (`Horizon.Git.Ssh`), which serves git
-  fetches and pushes as `git_authorize/4` allows; for any other kind it
+  fetches and pushes as `git_authorize/4` (or `/5`) allows; for any other kind it
   means passthrough. For `:udp` (asked only of links given a `:datagram`
   function), only `:passthrough` relays it; anything else drops it.
   `host` is `nil` when nothing named the destination.
@@ -85,6 +85,21 @@ defmodule Horizon.Hooks do
   refused. The message of a refusal is shown to the guest's git.
   """
   @callback git_authorize(session(), host :: String.t(), :fetch | :push, repo :: String.t()) ::
+              {:ok, git_upstream()} | {:deny, String.t()}
+
+  @doc """
+  `git_authorize/4` given the `origin` of the connection (`c:origin/2`,
+  nil when unknown), for a key that is one agent's or service's rather
+  than the whole session's. When defined it is asked instead of
+  `git_authorize/4`.
+  """
+  @callback git_authorize(
+              session(),
+              host :: String.t(),
+              :fetch | :push,
+              repo :: String.t(),
+              origin :: String.t() | nil
+            ) ::
               {:ok, git_upstream()} | {:deny, String.t()}
 
   @doc """
@@ -173,6 +188,7 @@ defmodule Horizon.Hooks do
 
   @optional_callbacks git_authorize: 4,
                       observe_response: 5,
+                      git_authorize: 5,
                       answer_request: 4,
                       check_request: 4,
                       check_request: 5,
