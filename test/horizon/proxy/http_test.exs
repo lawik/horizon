@@ -276,6 +276,27 @@ defmodule Horizon.Proxy.HttpTest do
     assert exchange(other, :gen_tcp, "GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n") =~ "GET /plain"
   end
 
+  test "a refusal closes the connection, so a body never sent cannot swallow the next request",
+       %{port: port} do
+    TestHooks.put_requests(fn _session, _method, _host, path ->
+      if path == "/upload",
+        do: {:respond, 403, [{"content-type", "text/plain"}], "not allowed\n"},
+        else: :allow
+    end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+
+    # Refused before its body, the client keeps it and goes on to the next request.
+    :ok = :gen_tcp.send(socket, "POST /upload HTTP/1.1\r\nHost: localhost\r\ncontent-length: 1000\r\n\r\n")
+    {:ok, refusal} = :gen_tcp.recv(socket, 0, 2_000)
+    assert refusal =~ "HTTP/1.1 403"
+    assert refusal =~ ~r/\r\nconnection: close\r\n/i
+
+    _ = :gen_tcp.send(socket, "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert {:error, :closed} = :gen_tcp.recv(socket, 0, 2_000)
+  end
+
   test "the policy may sign a request last, seeing its whole URL", %{port: port} do
     test = self()
 

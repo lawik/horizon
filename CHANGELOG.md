@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fix: an answer the proxy gave in place of the upstream's (a policy's
+  refusal, a private address, an upstream that failed) left the
+  connection open. Given before the request body was read, the server
+  then waited for that body, and a client that stopped sending it once
+  refused had its next request on the connection taken for it, never
+  answered. Such answers now say `connection: close` and close it
+  (HTTP/1.x), so the client reconnects.
 - Fix: a name the guest gave for a host (a TLS server name, a `Host`
   header, a name it had resolved) went into the URL a request was relayed
   to as it was. One like `127.0.0.1:5432#.example.com` matched a rule for

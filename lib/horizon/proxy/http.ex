@@ -39,7 +39,7 @@ defmodule Horizon.Proxy.Http do
     %{port: port} = get_peer_data(conn)
 
     case Flows.lookup(port) do
-      nil -> send_resp(conn, 403, "#{Horizon.label()}: this listener only serves guest connections\n")
+      nil -> refuse(conn, 403, "#{Horizon.label()}: this listener only serves guest connections\n")
       flow -> forward(conn, flow)
     end
   end
@@ -103,7 +103,7 @@ defmodule Horizon.Proxy.Http do
         respond_instead(conn, flow, host, {status, headers, response})
 
       {:error, _reason, conn} ->
-        send_resp(conn, 400, "#{Horizon.label()}: could not read the request\n")
+        refuse(conn, 400, "#{Horizon.label()}: could not read the request\n")
     end
   end
 
@@ -118,12 +118,12 @@ defmodule Horizon.Proxy.Http do
       Horizon.tag(%{method: conn.method, url: "#{host}#{conn.request_path}", host: host}, flow)
     )
 
-    conn |> merge_resp_headers(headers) |> send_resp(status, body)
+    conn |> merge_resp_headers(headers) |> refuse(status, body)
   end
 
   defp refuse_name(conn, flow, named) do
     Logger.warning("#{Horizon.who(flow)}: refused #{conn.method} to #{inspect(named)}, not a host name")
-    send_resp(conn, 400, "#{Horizon.label()}: #{inspect(named)} is not a host name\n")
+    refuse(conn, 400, "#{Horizon.label()}: #{inspect(named)} is not a host name\n")
   end
 
   defp refuse_private(conn, flow, host) do
@@ -137,7 +137,24 @@ defmodule Horizon.Proxy.Http do
       Horizon.tag(%{method: conn.method, url: "#{host}#{conn.request_path}", host: host}, flow)
     )
 
-    send_resp(conn, 403, "#{Horizon.label()}: #{host} is on a private network\n")
+    refuse(conn, 403, "#{Horizon.label()}: #{host} is on a private network\n")
+  end
+
+  # An answer given in place of the upstream's closes the connection
+  # after it: most come before the request body is read, and a failed
+  # relay may have read only part of it. Kept open, Bandit reads on for
+  # the body the request announced, and a client that stops sending it
+  # once refused, as some do, has its next request on the connection
+  # taken for that body: it gets no answer and the connection hangs.
+  # Closed, the client sees as much and reconnects. HTTP/2 has no such
+  # header and refuses a stream, not the connection.
+  defp refuse(conn, status, body) do
+    conn =
+      if get_http_protocol(conn) in [:"HTTP/1.1", :"HTTP/1.0"],
+        do: put_resp_header(conn, "connection", "close"),
+        else: conn
+
+    send_resp(conn, status, body)
   end
 
   # The name comes from the guest, and the request is made from the
@@ -201,7 +218,7 @@ defmodule Horizon.Proxy.Http do
         conn
 
       {:ok, {:pending, _status}} ->
-        send_resp(conn, 502, "#{Horizon.label()}: upstream sent no response\n")
+        refuse(conn, 502, "#{Horizon.label()}: upstream sent no response\n")
 
       {:error, error, {:pending, _status}} ->
         Logger.warning("#{Horizon.who(flow)}: #{conn.method} #{url} failed: #{Exception.message(error)}")
@@ -214,7 +231,7 @@ defmodule Horizon.Proxy.Http do
           Horizon.tag(%{method: conn.method, url: "#{scheme}://#{host}#{conn.request_path}", host: host}, flow)
         )
 
-        send_resp(conn, 502, "#{Horizon.label()}: #{Exception.message(error)}\n")
+        refuse(conn, 502, "#{Horizon.label()}: #{Exception.message(error)}\n")
 
       {:error, _error, {:sent, _status}} ->
         conn
