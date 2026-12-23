@@ -192,6 +192,7 @@ defmodule Horizon.Proxy.Http do
     if capture, do: start_capture()
 
     Process.put(:horizon_conn, conn)
+    Process.put(:horizon_observe, {flow, host})
     if rewritten, do: tee(:horizon_capture_request, rewritten)
     request = Finch.build(conn.method, url, headers, rewritten || request_body(conn))
 
@@ -199,6 +200,7 @@ defmodule Horizon.Proxy.Http do
       Finch.stream_while(request, Horizon.Finch, {:pending, nil}, &respond/2, receive_timeout: @receive_timeout)
 
     conn = Process.delete(:horizon_conn)
+    Process.delete(:horizon_observe)
     finish_capture(capture, result, Horizon.hooks().injected_values(flow.session, host))
 
     case result do
@@ -337,6 +339,7 @@ defmodule Horizon.Proxy.Http do
   defp respond({:headers, headers}, {:pending, status}) do
     if Process.get(:horizon_capture_response), do: Process.put(:horizon_capture_headers, headers)
     conn = Process.get(:horizon_conn)
+    observe(conn, status, headers)
     # No body follows these, so the length the upstream gave is the only
     # one there is: of what a GET would have sent. Any other is chunked.
     bodyless? = conn.method == "HEAD" or status in [204, 304]
@@ -378,6 +381,20 @@ defmodule Horizon.Proxy.Http do
   end
 
   defp respond(_other, acc), do: {:cont, acc}
+
+  # A hook that fails is logged, never the guest's response.
+  defp observe(conn, status, headers) do
+    hooks = Horizon.hooks()
+
+    with {flow, host} <- Process.get(:horizon_observe),
+         true <- function_exported?(hooks, :observe_response, 5) do
+      try do
+        hooks.observe_response(flow.session, host, conn.req_headers, status, headers)
+      rescue
+        error -> Logger.warning("#{Horizon.who(flow)}: observe_response failed: #{Exception.message(error)}")
+      end
+    end
+  end
 
   # While an exchange is captured, its bodies are copied as they stream
   # past, up to the limit, into buffers in the process dictionary: the

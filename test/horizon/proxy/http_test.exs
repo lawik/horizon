@@ -378,4 +378,37 @@ defmodule Horizon.Proxy.HttpTest do
     assert response =~ "you sent refresh=named"
     refute response =~ "POST /oauth/token?"
   end
+
+  test "the policy is told of each response, with the request's headers as the guest sent them",
+       %{port: port} do
+    test = self()
+    TestHooks.put_headers([{"localhost", "authorization", "Bearer real"}])
+
+    TestHooks.put_observer(fn session, host, request_headers, status, response_headers ->
+      send(test, {:observed, session, host, request_headers, status, response_headers})
+    end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+
+    request =
+      "GET /seen HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer placeholder\r\nX-Session: s1\r\n\r\n"
+
+    assert exchange(socket, :gen_tcp, request) =~ "HTTP/1.1 201"
+
+    assert_received {:observed, "test", "localhost", request_headers, 201, response_headers}
+    assert {"authorization", "Bearer placeholder"} in request_headers
+    assert {"x-session", "s1"} in request_headers
+    assert List.keymember?(response_headers, "content-length", 0)
+  end
+
+  test "an observer that fails leaves the response alone", %{port: port} do
+    TestHooks.put_observer(fn _session, _host, _request, _status, _response -> raise "oops" end)
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert exchange(socket, :gen_tcp, "GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n") =~ "HTTP/1.1 201"
+    end)
+  end
 end

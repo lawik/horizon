@@ -156,7 +156,23 @@ defmodule Horizon.Hooks do
   @callback answer_request(session(), method :: String.t(), host :: String.t(), path :: String.t()) ::
               (binary() -> {:respond, 100..599, headers(), iodata()}) | nil
 
+  @doc """
+  Is told of each relayed request's response as it starts, with the
+  request's headers as the guest sent them (before `apply_headers/3`) and
+  the status and headers the upstream answered with: for a host to learn
+  from answers, such as a credential that hit a limit. What it returns
+  is ignored, and it must be quick: the response waits on it. Optional.
+  """
+  @callback observe_response(
+              session(),
+              host :: String.t(),
+              request_headers :: headers(),
+              status :: 100..599,
+              response_headers :: headers()
+            ) :: term()
+
   @optional_callbacks git_authorize: 4,
+                      observe_response: 5,
                       answer_request: 4,
                       check_request: 4,
                       check_request: 5,

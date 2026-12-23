@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `Horizon.Hooks.observe_response/5` (optional): told of each relayed
+  response as it starts, with the request's headers as the guest sent
+  them and the upstream's status and headers. For a host to learn from
+  answers, such as a credential that hit a limit.
 - Fix: an answer the proxy gave in place of the upstream's (a policy's
   refusal, a private address, an upstream that failed) left the
   connection open. Given before the request body was read, the server

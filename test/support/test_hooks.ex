@@ -21,7 +21,8 @@ defmodule Horizon.TestHooks do
     rewriter: nil,
     answerer: nil,
     names: %{},
-    listener: nil
+    listener: nil,
+    observer: nil
   }
 
   @doc "Back to the defaults: no rules, no headers, capture off, private networks denied."
@@ -54,6 +55,9 @@ defmodule Horizon.TestHooks do
 
   @doc "Answers rewrite_body/4 with `fun`, given (session, method, host, path)."
   def put_rewriter(fun), do: update(:rewriter, fun)
+
+  @doc "Calls `fun` from observe_response/5, given (session, host, request headers, status, response headers)."
+  def put_observer(fun), do: update(:observer, fun)
 
   @doc "Names resolve/2 answers itself, as `%{name => address}`."
   def put_names(names), do: update(:names, names)
@@ -159,6 +163,11 @@ defmodule Horizon.TestHooks do
   @impl true
   def origin(_session, {10, 0, 2, 15}), do: nil
   def origin(_session, {_, _, _, last}), do: "agent-#{last}"
+
+  @impl true
+  def observe_response(session, host, request_headers, status, response_headers) do
+    if fun = state().observer, do: fun.(session, host, request_headers, status, response_headers)
+  end
 
   @impl true
   def broadcast(topic, message) do
