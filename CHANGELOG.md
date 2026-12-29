@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A request body sent with gzip or zstd is offered to
+  `rewrite_body/4` decoded, and sent on uncompressed if the policy
+  changes it (Codex compresses its requests with zstd). Other
+  encodings are still streamed through untouched.
 - The git door tells the hooks which agent or service is asking:
   `git_authorize/5` is `git_authorize/4` with the connection's origin
   (`origin/2`, nil when unknown), asked instead of it when defined, so a

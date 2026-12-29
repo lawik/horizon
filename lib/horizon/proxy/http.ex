@@ -9,7 +9,8 @@ defmodule Horizon.Proxy.Http do
   TLS connection. Bodies are streamed in both directions, so server-sent
   events and large transfers pass through as they happen, except a
   request body the policy rewrites (`c:Horizon.Hooks.rewrite_body/4`),
-  which is read in full first. With capture
+  which is read in full first, and decoded first when sent with gzip or
+  zstd (it is then sent on uncompressed). With capture
   on, a copy of each exchange is kept by `Horizon.Proxy.Capture`.
 
   Not handled yet: WebSocket upgrades and anything else that takes over
@@ -177,11 +178,11 @@ defmodule Horizon.Proxy.Http do
   defp relay(conn, flow, host) do
     scheme = if flow.kind == :tls, do: "https", else: "http"
     {url, shown_url} = urls(conn, flow, scheme, host)
-    {conn, rewritten} = rewrite(conn, flow, host)
+    {conn, rewritten, decoded?} = rewrite(conn, flow, host)
 
     headers =
       conn.req_headers
-      |> Enum.reject(fn {name, _value} -> name in @hop_by_hop end)
+      |> Enum.reject(fn {name, _value} -> name in dropped_headers(decoded?) end)
       |> apply_headers(flow, host)
       |> sized(rewritten)
       |> sign(flow.session, conn.method, url)
@@ -249,20 +250,58 @@ defmodule Horizon.Proxy.Http do
   end
 
   # A body the policy rewrites is read whole, here, before anything is
-  # sent upstream; any other is streamed (`request_body/1`).
+  # sent upstream; any other is streamed (`request_body/1`). One sent
+  # with gzip or zstd is decoded for the policy, and if the policy
+  # changes it, sent on uncompressed (the third element says so); one
+  # that does not decode, or is not changed, is sent as it came.
   defp rewrite(conn, flow, host) do
     hooks = Horizon.hooks()
     path = if conn.query_string == "", do: conn.request_path, else: conn.request_path <> "?" <> conn.query_string
 
     with true <- function_exported?(hooks, :rewrite_body, 4),
-         true <- get_req_header(conn, "content-encoding") in [[], ["identity"]],
+         {:ok, encoding} <- encoding(get_req_header(conn, "content-encoding")),
          fun when is_function(fun, 1) <- hooks.rewrite_body(flow.session, conn.method, host, path),
          {:ok, body, conn} <- read_whole(conn, []) do
-      {conn, IO.iodata_to_binary(fun.(body))}
+      rewrite_decoded(conn, body, encoding, fun)
     else
-      {:error, _reason, conn} -> {conn, ""}
-      _ -> {conn, nil}
+      {:error, _reason, conn} -> {conn, "", false}
+      _ -> {conn, nil, false}
     end
+  end
+
+  defp dropped_headers(true), do: ["content-encoding" | @hop_by_hop]
+  defp dropped_headers(false), do: @hop_by_hop
+
+  defp rewrite_decoded(conn, body, nil, fun), do: {conn, IO.iodata_to_binary(fun.(body)), false}
+
+  defp rewrite_decoded(conn, body, encoding, fun) do
+    with {:ok, plain} <- decode(encoding, body),
+         rewritten when rewritten != plain <- IO.iodata_to_binary(fun.(plain)) do
+      {conn, rewritten, true}
+    else
+      _ -> {conn, body, false}
+    end
+  end
+
+  defp encoding([]), do: {:ok, nil}
+  defp encoding(["identity"]), do: {:ok, nil}
+  defp encoding([value]), do: value |> String.trim() |> String.downcase() |> known_encoding()
+  defp encoding(_), do: :error
+
+  defp known_encoding(value) when value in ["gzip", "x-gzip"], do: {:ok, :gzip}
+  defp known_encoding("zstd"), do: {:ok, :zstd}
+  defp known_encoding(_), do: :error
+
+  defp decode(:gzip, body) do
+    {:ok, :zlib.gunzip(body)}
+  rescue
+    _ -> :error
+  end
+
+  defp decode(:zstd, body) do
+    {:ok, body |> :zstd.decompress() |> IO.iodata_to_binary()}
+  rescue
+    _ -> :error
   end
 
   defp read_whole(conn, acc) do

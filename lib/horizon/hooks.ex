@@ -154,8 +154,9 @@ defmodule Horizon.Hooks do
   relayed: nil to stream it through as it is (the usual case), or a
   function given the whole body that returns the body to send instead.
   The body is then read in full first, and `content-length` set to fit.
-  `path` includes the query string. Bodies with a `content-encoding` are
-  never offered. Optional.
+  `path` includes the query string. A body sent with gzip or zstd is
+  given decoded, and sent on uncompressed if the function changes it;
+  bodies with any other `content-encoding` are never offered. Optional.
   """
   @callback rewrite_body(session(), method :: String.t(), host :: String.t(), path :: String.t()) ::
               (binary() -> iodata()) | nil

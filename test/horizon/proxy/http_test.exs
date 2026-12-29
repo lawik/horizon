@@ -336,15 +336,63 @@ defmodule Horizon.Proxy.HttpTest do
     assert_received {:rewriting, "test", "POST", "localhost", "/v1/messages?beta=true"}
   end
 
-  test "a body not rewritten, or sent compressed, streams through as it was", %{port: port} do
+  test "a body sent in an encoding not decoded here streams through as it was", %{port: port} do
     TestHooks.put_rewriter(fn _session, _method, _host, _path -> fn _body -> "replaced" end end)
 
     {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
     :ok = Flows.register(socket, flow(:http, port))
-    head = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\n"
+    head = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: br\r\nContent-Length: 4\r\n\r\n"
     response = exchange(socket, :gen_tcp, [head, "MARK"])
 
     assert response =~ "POST /v1/messages?\nMARK\n"
+    refute response =~ "replaced"
+  end
+
+  for {encoding, encode} <- [{"gzip", &:zlib.gzip/1}, {"zstd", &:zstd.compress/1}] do
+    test "a #{encoding} body is decoded for the policy and sent on uncompressed", %{port: port} do
+      TestHooks.put_rewriter(fn _session, _method, _host, _path -> &String.replace(&1, "MARK", "rules") end)
+
+      {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+      :ok = Flows.register(socket, flow(:http, port))
+      body = IO.iodata_to_binary(unquote(encode).("before MARK after"))
+
+      head =
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: #{unquote(encoding)}\r\n" <>
+          "Content-Length: #{byte_size(body)}\r\n\r\n"
+
+      response = exchange(socket, :gen_tcp, [head, body])
+
+      assert response =~ "before rules after\n"
+      assert response =~ "content-length=18"
+      refute response =~ "content-encoding"
+    end
+  end
+
+  test "a compressed body the policy leaves as it was is sent as it came", %{port: port} do
+    TestHooks.put_rewriter(fn _session, _method, _host, _path -> & &1 end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+    body = :zlib.gzip("plain")
+
+    head =
+      "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: #{byte_size(body)}\r\n\r\n"
+
+    response = exchange(socket, :gen_tcp, [head, body])
+
+    assert response =~ "content-encoding=gzip"
+    assert response =~ "content-length=#{byte_size(body)}"
+  end
+
+  test "a body that does not decode is sent as it came", %{port: port} do
+    TestHooks.put_rewriter(fn _session, _method, _host, _path -> fn _body -> "replaced" end end)
+
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+    :ok = Flows.register(socket, flow(:http, port))
+    head = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: zstd\r\nContent-Length: 4\r\n\r\n"
+    response = exchange(socket, :gen_tcp, [head, "MARK"])
+
+    assert response =~ "MARK\n"
     refute response =~ "replaced"
   end
 
