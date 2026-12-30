@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `observe_response/5` can return `:retry` to have a request sent again,
+  with its headers applied anew, before the guest sees the answer: for
+  a request whose body was read whole or that has none, at most twice.
+  For putting another credential in when one hits its limit.
 - A request body sent with gzip or zstd is offered to
   `rewrite_body/4` decoded, and sent on uncompressed if the policy
   changes it (Codex compresses its requests with zstd). Other

@@ -459,4 +459,75 @@ defmodule Horizon.Proxy.HttpTest do
       assert exchange(socket, :gen_tcp, "GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n") =~ "HTTP/1.1 201"
     end)
   end
+
+  describe "sent again when the policy asks" do
+    setup do
+      test = self()
+      TestHooks.put_headers([{"localhost", "authorization", "Bearer first"}])
+
+      # Every answer is taken as a credential at its limit, and another put in.
+      TestHooks.put_observer(fn _session, _host, _request, status, _response ->
+        send(test, {:observed, status})
+        TestHooks.put_headers([{"localhost", "authorization", "Bearer second"}])
+        :retry
+      end)
+
+      on_exit(fn -> :persistent_term.erase({__MODULE__, :retry}) end)
+      :ok
+    end
+
+    test "a body read whole goes again with the headers applied anew", %{port: port} do
+      TestHooks.put_rewriter(fn _session, _method, _host, _path -> & &1 end)
+      test = self()
+
+      TestHooks.put_observer(fn _session, _host, _request, status, _response ->
+        send(test, {:observed, status})
+
+        case :persistent_term.get({__MODULE__, :retry}, 0) do
+          0 ->
+            :persistent_term.put({__MODULE__, :retry}, 1)
+            TestHooks.put_headers([{"localhost", "authorization", "Bearer second"}])
+            :retry
+
+          _ ->
+            :ok
+        end
+      end)
+
+      {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+      :ok = Flows.register(socket, flow(:http, port))
+      head = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n"
+      response = exchange(socket, :gen_tcp, [head, "hello"])
+
+      assert response =~ "HTTP/1.1 201"
+      assert response =~ "hello\n"
+      assert response =~ "authorization=Bearer second"
+      refute response =~ "Bearer first"
+      assert_received {:observed, 201}
+      assert_received {:observed, 201}
+      refute_received {:observed, _}
+    end
+
+    test "at most twice", %{port: port} do
+      {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+      :ok = Flows.register(socket, flow(:http, port))
+
+      assert exchange(socket, :gen_tcp, "GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n") =~ "HTTP/1.1 201"
+
+      for _ <- 1..3, do: assert_received({:observed, 201})
+      refute_received {:observed, _}
+    end
+
+    test "a streamed body is not", %{port: port} do
+      {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, Proxy.port(:http), [:binary, active: false])
+      :ok = Flows.register(socket, flow(:http, port))
+      head = "POST /v1/things HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n"
+      response = exchange(socket, :gen_tcp, [head, "hello"])
+
+      assert response =~ "hello\n"
+      assert response =~ "authorization=Bearer first"
+      assert_received {:observed, 201}
+      refute_received {:observed, _}
+    end
+  end
 end

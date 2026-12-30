@@ -176,8 +176,13 @@ defmodule Horizon.Hooks do
   Is told of each relayed request's response as it starts, with the
   request's headers as the guest sent them (before `apply_headers/3`) and
   the status and headers the upstream answered with: for a host to learn
-  from answers, such as a credential that hit a limit. What it returns
-  is ignored, and it must be quick: the response waits on it. Optional.
+  from answers, such as a credential that hit a limit. It must be quick:
+  the response waits on it. Returning `:retry` has the request sent
+  again instead, with `apply_headers` asked anew (to put another
+  credential in), and the answer begun dropped unseen by the guest: for
+  a request whose body was read whole (`rewrite_body/4`) or that has
+  none, at most twice; otherwise the answer goes on to the guest. Any
+  other return is ignored. Optional.
   """
   @callback observe_response(
               session(),
@@ -185,7 +190,7 @@ defmodule Horizon.Hooks do
               request_headers :: headers(),
               status :: 100..599,
               response_headers :: headers()
-            ) :: term()
+            ) :: :retry | term()
 
   @optional_callbacks git_authorize: 4,
                       observe_response: 5,

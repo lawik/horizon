@@ -10,7 +10,9 @@ defmodule Horizon.Proxy.Http do
   events and large transfers pass through as they happen, except a
   request body the policy rewrites (`c:Horizon.Hooks.rewrite_body/4`),
   which is read in full first, and decoded first when sent with gzip or
-  zstd (it is then sent on uncompressed). With capture
+  zstd (it is then sent on uncompressed). Such a request, or one with no
+  body, can be sent again when the policy asks on seeing the answer
+  (`c:Horizon.Hooks.observe_response/5`). With capture
   on, a copy of each exchange is kept by `Horizon.Proxy.Capture`.
 
   Not handled yet: WebSocket upgrades and anything else that takes over
@@ -31,6 +33,7 @@ defmodule Horizon.Proxy.Http do
   @hop_by_hop ~w(connection keep-alive proxy-authenticate proxy-authorization proxy-connection te trailer transfer-encoding upgrade host)
   @bodyless_methods ~w(GET HEAD DELETE OPTIONS)
   @receive_timeout :timer.minutes(30)
+  @retries 2
 
   @impl true
   def init(opts), do: opts
@@ -180,12 +183,7 @@ defmodule Horizon.Proxy.Http do
     {url, shown_url} = urls(conn, flow, scheme, host)
     {conn, rewritten, decoded?} = rewrite(conn, flow, host)
 
-    headers =
-      conn.req_headers
-      |> Enum.reject(fn {name, _value} -> name in dropped_headers(decoded?) end)
-      |> apply_headers(flow, host)
-      |> sized(rewritten)
-      |> sign(flow.session, conn.method, url)
+    headers = upstream_headers(conn, flow, host, url, rewritten, decoded?)
 
     capture =
       Capture.begin(flow.session, conn.method, shown_url, headers, Horizon.hooks().injected_headers(flow.session, host))
@@ -195,11 +193,9 @@ defmodule Horizon.Proxy.Http do
     Process.put(:horizon_conn, conn)
     Process.put(:horizon_observe, {flow, host})
     if rewritten, do: tee(:horizon_capture_request, rewritten)
-    request = Finch.build(conn.method, url, headers, rewritten || request_body(conn))
-
-    result =
-      Finch.stream_while(request, Horizon.Finch, {:pending, nil}, &respond/2, receive_timeout: @receive_timeout)
-
+    body = rewritten || request_body(conn)
+    result = send_upstream(conn, flow, {host, url}, {headers, body, decoded?}, @retries)
+    Process.delete(:horizon_retry)
     conn = Process.delete(:horizon_conn)
     Process.delete(:horizon_observe)
     finish_capture(capture, result, Horizon.hooks().injected_values(flow.session, host))
@@ -239,6 +235,39 @@ defmodule Horizon.Proxy.Http do
       {:error, _error, {:sent, _status}} ->
         conn
     end
+  end
+
+  # Sent again, at most `retries` more times, when the policy asks it on
+  # seeing the answer begin (`c:Horizon.Hooks.observe_response/5`), with
+  # its headers applied anew: only a request whose body is held whole
+  # here, or that has none, since a streamed one is gone once sent.
+  defp send_upstream(conn, flow, {host, url} = target, {headers, body, decoded?}, retries) do
+    Process.put(:horizon_retry, retries > 0 and not match?({:stream, _}, body))
+    request = Finch.build(conn.method, url, headers, body)
+
+    case Finch.stream_while(request, Horizon.Finch, {:pending, nil}, &respond/2, receive_timeout: @receive_timeout) do
+      {:ok, {:retry, status}} ->
+        Logger.info("#{Horizon.who(flow)}: #{conn.method} #{url} -> #{status}, sent again as the policy asked")
+
+        send_upstream(
+          conn,
+          flow,
+          target,
+          {upstream_headers(conn, flow, host, url, body, decoded?), body, decoded?},
+          retries - 1
+        )
+
+      result ->
+        result
+    end
+  end
+
+  defp upstream_headers(conn, flow, host, url, body, decoded?) do
+    conn.req_headers
+    |> Enum.reject(fn {name, _value} -> name in dropped_headers(decoded?) end)
+    |> apply_headers(flow, host)
+    |> sized(if is_binary(body), do: body)
+    |> sign(flow.session, conn.method, url)
   end
 
   defp apply_headers(headers, flow, host) do
@@ -376,29 +405,11 @@ defmodule Horizon.Proxy.Http do
     do: {:cont, {:pending, nil}}
 
   defp respond({:headers, headers}, {:pending, status}) do
-    if Process.get(:horizon_capture_response), do: Process.put(:horizon_capture_headers, headers)
     conn = Process.get(:horizon_conn)
-    observe(conn, status, headers)
-    # No body follows these, so the length the upstream gave is the only
-    # one there is: of what a GET would have sent. Any other is chunked.
-    bodyless? = conn.method == "HEAD" or status in [204, 304]
 
-    headers =
-      Enum.reject(headers, fn {name, _value} ->
-        name in @hop_by_hop or (name == "content-length" and not bodyless?)
-      end)
-
-    conn = %{conn | resp_headers: headers}
-
-    conn =
-      if bodyless? do
-        send_resp(conn, status, "")
-      else
-        send_chunked(conn, status)
-      end
-
-    Process.put(:horizon_conn, conn)
-    {:cont, {:sent, status}}
+    if observe(conn, status, headers) == :retry and Process.get(:horizon_retry),
+      do: {:halt, {:retry, status}},
+      else: answer(conn, status, headers)
   end
 
   defp respond({:data, data}, {:sent, _status} = acc) do
@@ -420,6 +431,30 @@ defmodule Horizon.Proxy.Http do
   end
 
   defp respond(_other, acc), do: {:cont, acc}
+
+  defp answer(conn, status, headers) do
+    if Process.get(:horizon_capture_response), do: Process.put(:horizon_capture_headers, headers)
+    # No body follows these, so the length the upstream gave is the only
+    # one there is: of what a GET would have sent. Any other is chunked.
+    bodyless? = conn.method == "HEAD" or status in [204, 304]
+
+    headers =
+      Enum.reject(headers, fn {name, _value} ->
+        name in @hop_by_hop or (name == "content-length" and not bodyless?)
+      end)
+
+    conn = %{conn | resp_headers: headers}
+
+    conn =
+      if bodyless? do
+        send_resp(conn, status, "")
+      else
+        send_chunked(conn, status)
+      end
+
+    Process.put(:horizon_conn, conn)
+    {:cont, {:sent, status}}
+  end
 
   # A hook that fails is logged, never the guest's response.
   defp observe(conn, status, headers) do
